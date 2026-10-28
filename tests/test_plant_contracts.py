@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from communication.security import CommandSecurityPolicy
 from communication.simulated import SimulatedCommunication
 from plant.interface import ControlCommand, PlantInterface, PlantState
 from plant.simulated.fmu_plant import FMUPlant
@@ -138,4 +139,40 @@ def test_twin_pipeline_stamps_commands_with_observation_identity():
     assert second.timestamp_s == 0.5
     assert first.command_id
     assert second.command_id != first.command_id
-    assert first.source == "controller:baseline"
+    assert first.source == "controller"
+    assert first.metadata["controller"] == "baseline"
+
+
+def test_pipeline_commands_pass_the_transport_security_policy():
+    measurement = {
+        "timestamp_s": 0.0,
+        "T_sensor_C": 90.0,
+        "T_frame_C": 78.0,
+        "T_ambient_C": 20.0,
+        "P_electrical_W": 20000.0,
+        "P_shaft_W": 18500.0,
+        "P_loss_total_W": 1500.0,
+        "I_rms_A": 32.85,
+        "speed_rpm": 1462.5,
+        "omega_rad_s": 1462.5 * 2.0 * 3.141592653589793 / 60.0,
+        "torque_load_Nm": 120.8,
+        "torque_motor_Nm": 123.0,
+        "line_voltage_rms_V": 400.0,
+        "supply_frequency_Hz": 50.0,
+        "power_factor": 0.898,
+        "voltage_unbalance_percent": 0.0,
+        "current_pu": 1.0,
+        "load_torque_pu": 1.0,
+        "vibration_mm_s_out": 0.0,
+        "mechanical_unbalance_supported": 0.0,
+    }
+    pipeline = TwinPipeline(controller_name="constrained")
+    policy = CommandSecurityPolicy()
+    pipeline.reset(measurement)
+
+    previous = ControlCommand(load_torque_pu=1.0)
+    for tick in range(5):
+        measurement["timestamp_s"] = tick * 0.5
+        command = pipeline.tick(measurement, previous, 0.5).command
+        policy.validate(command)
+        previous = command

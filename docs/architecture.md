@@ -1,10 +1,14 @@
 # Cybersecurity-Ready Motor Digital Twin Architecture
 
-This repository currently implements a simulation foundation for a future
-cyber-resilient industrial motor control project. The only plant is the 18.5
-kW MSL 4.1.0 squirrel-cage induction benchmark. Attack logic, network
-monitoring, anomaly response, risk scoring, ML, and hardware connectivity are
-intentionally not implemented.
+This repository implements a simulation foundation for a cyber-resilient
+industrial motor control project. The only plant is the 18.5 kW MSL 4.1.0
+squirrel-cage induction benchmark. A command/telemetry security boundary with an
+audit trail, live cyberattack injection, a cyber-physical detector with
+cyber-versus-physical diagnosis and detection metrics, and token-protected live
+control are implemented. Modbus/fieldbus adapters, authenticated telemetry
+frames, ML, and autonomous risk policies are not. See
+[threat-model.md](threat-model.md) for assets, threats, controls, and residual
+risk.
 
 ## Runtime boundary
 
@@ -62,29 +66,86 @@ metrics and result files. It must not be passed to controllers, estimators,
 diagnostics, the live state schema, AAS snapshots, or future cybersecurity
 logic.
 
-## Future cybersecurity insertion point
+## Security boundary
 
-The future security layer should be a `SecurityAwareCommunication` adapter
-that wraps the existing `CommunicationInterface`. It can observe or validate
-`PlantState` and `ControlCommand`, compare measurements against the digital
-twin, and eventually decide whether a command is allowed, modified, blocked,
-or replaced with a safe-state command. The plant model and controller should
-not need to know whether those decisions came from a security layer.
-
-The intended future flow is:
+The security layer is a policy-enforcing wrapper at the transport boundary
+rather than a separate adapter: `PlantCommunication` validates and audits every
+`ControlCommand` and `PlantState` that crosses it.
 
 ```text
-PlantState -> communication/security boundary -> controller/twin
-Controller command -> security decision -> communication boundary -> plant
+PlantState -> security policy + audit -> controller/twin
+Controller command -> signing -> security policy + audit -> plant
 ```
 
-Attack simulation, network protocol implementation, anomaly detection, risk
-assessment, and prevention are deliberately deferred.
+- `CommandSecurityPolicy` rejects untrusted sources, out-of-range setpoints,
+  non-finite values, oversized metadata, stale timestamps, replayed command IDs,
+  and bad HMAC-SHA256 signatures. `seen_ids_path` persists accepted IDs so a
+  replay is caught after a process restart; `max_command_age_s` plus `clock`
+  enable wall-clock freshness checks on hardware.
+- `StateSecurityPolicy` rejects non-finite/implausible telemetry and repeated
+  identical frames.
+- `SecurityAuditLog` keeps a bounded trail (`results/security/*.jsonl`) and
+  feeds the `security` block of `twin_state_v1`, `/health`, and the UI.
+- The live loop turns a rejection into a safe stop command, an audit event, and
+  a visible `fail_safe` status instead of a silent task failure.
+
+## Cyber-physical detection
+
+`server/twin_pipeline.py` runs `CyberPhysicalDetector` every control cycle and
+exposes the result as `PipelineResult.cyber` and the `cyber` block of
+`twin_state_v1`:
+
+- network score (command source, finiteness, setpoint bounds)
+- speed residual vs the commanded reference
+- sensor vs observer winding temperature
+- frame-model innovation
+- power-balance (observed electrical-minus-shaft loss vs expected loss)
+- telemetry frame-replay fingerprints
+- CUSUM accumulation for slow drift
+
+Alerts require persistence across cycles and are suppressed during warmup. The
+diagnosis is one of `none`, `suspect`, `cyber`, or `physical`; a pure thermal or
+mechanical residual is labelled `physical` so physical degradation is not
+reported as an attack. `cybersecurity/metrics.py` summarizes precision, recall,
+F1, false-positive rate, and detection latency per trial.
+
+Live scenarios in `cybersecurity/cyber_attacks.py` can alter commands after
+signing (`command_tampering`, `unauthorized_command`) or telemetry after
+transport validation (`sensor_spoofing`, `false_data_injection`,
+`gradual_manipulation`, `replay`). Attack kind, onset, and active flags are
+ground truth for evaluation only: they are returned by the trial-start response
+and written to `results/security/<trial>_detection.json`, never placed in the
+broadcast state.
+
+## Server hardening
+
+- Mutating HTTP routes (`/trials/start`, `/trials/stop`, `/respond`) require a
+  constant-time-compared bearer token when `CYBER_RANGE_API_TOKEN` is set.
+  `/ws` accepts `?token=` or the `Authorization` header. `/health` stays
+  unauthenticated but exposes no secrets.
+- `trial_id` must be a UUID, participant IDs are bounded and character-checked,
+  `step_s`/`stop_s`/cyber values are bounded, FMU paths must resolve under
+  `models/`, and WebSocket frame size and retained state/client counts are
+  capped.
+- Responses carry `nosniff`, `DENY` framing, `no-referrer`,
+  `default-src 'none'` CSP, and `no-store` on control/health routes.
+
+## BaSyx transport hardening
+
+`BaSyxBridge` requires an absolute `http(s)` URL without embedded credentials or
+query/fragment, enforces a host allowlist (loopback by default,
+`CYBER_RANGE_BASYX_ALLOWED_HOSTS` for deployments), requires HTTPS for
+non-loopback hosts, attaches an optional `CYBER_RANGE_BASYX_TOKEN` bearer token,
+keeps TLS verification on, and refuses redirects.
+
+Telemetry integrity is currently plausibility + frame-replay based; it does not
+authenticate state frames. Command modification/blocking remains operator-driven
+(plus fail-safe stop), not an autonomous policy.
 
 ## Replacing simulation with hardware
 
 When the motor, VFD, PLC, and sensors become available, implement the concrete
 `HardwarePlant` and PLC/VFD `CommunicationInterface` adapter. Replace
 `FMUPlant` and `SimulatedCommunication`; the existing controllers, estimator,
-predictor, diagnostics, experiment coordination, and future security adapter
-should continue to use the same `PlantState` and `ControlCommand` contracts.
+predictor, diagnostics, experiment coordination, and security boundary should
+continue to use the same `PlantState` and `ControlCommand` contracts.

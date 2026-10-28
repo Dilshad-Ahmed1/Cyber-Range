@@ -11,6 +11,7 @@ import sys
 import json
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -28,6 +29,14 @@ SCENARIOS = [
     "supply_degradation", "frequency_deviation", "combined_supported",
 ]
 CONTROLLERS = ["baseline", "adaptive", "constrained"]
+CYBER_ATTACKS = [
+    "unauthorized_command",
+    "command_tampering",
+    "sensor_spoofing",
+    "false_data_injection",
+    "gradual_manipulation",
+    "replay",
+]
 
 st.set_page_config(page_title="Induction Twin", page_icon="⚙️", layout="wide")
 
@@ -140,6 +149,14 @@ def download_buttons(dataframe: pd.DataFrame, stem: str) -> None:
 def render_live_view() -> None:
     st.title("Live Twin | Operator Study")
     server_url = st.text_input("Twin server URL", "http://127.0.0.1:8000").rstrip("/")
+    api_token = st.text_input(
+        "API token (optional for localhost)",
+        type="password",
+        help="Set CYBER_RANGE_API_TOKEN on the server and paste the same value here.",
+    )
+    auth_headers = (
+        {"Authorization": f"Bearer {api_token}"} if api_token else {}
+    )
 
     server_status = None
     try:
@@ -148,6 +165,11 @@ def render_live_view() -> None:
         server_status = health_response.json()
     except requests.RequestException as error:
         st.error(f"Live server is unavailable: {error}")
+
+    if server_status is not None and server_status.get("auth_required") and not api_token:
+        st.warning(
+            "This server requires a bearer token for trial control; paste it above."
+        )
 
     server_running = bool(server_status and server_status.get("running"))
     if server_status is not None:
@@ -162,6 +184,7 @@ def render_live_view() -> None:
                 try:
                     stop_response = requests.post(
                         f"{server_url}/trials/stop",
+                        headers=auth_headers,
                         timeout=10,
                     )
                     stop_response.raise_for_status()
@@ -182,6 +205,10 @@ def render_live_view() -> None:
         condition = st.selectbox("Condition", ["dashboard", "vr"])
         trial_id = st.text_input("Trial ID", "")
         scenario = st.selectbox("Scenario", [item for item in SCENARIOS if item != "healthy"])
+        cyber_attack = st.selectbox(
+            "Cyber attack (optional)",
+            ["none", *CYBER_ATTACKS],
+        )
         controller = "constrained"
         stop_s = st.number_input("Trial duration (s)", min_value=60.0, value=900.0, step=60.0)
         start_clicked = st.form_submit_button(
@@ -200,9 +227,15 @@ def render_live_view() -> None:
             "fmu": str(DEFAULT_FMU),
             "step_s": 0.5,
             "stop_s": stop_s,
+            "cyber_attack": None if cyber_attack == "none" else cyber_attack,
         }
         try:
-            response = requests.post(f"{server_url}/trials/start", json=body, timeout=5)
+            response = requests.post(
+                f"{server_url}/trials/start",
+                json=body,
+                headers=auth_headers,
+                timeout=5,
+            )
             response.raise_for_status()
             st.session_state.live_trial = response.json()
             st.session_state.live_participant = participant_id
@@ -230,6 +263,8 @@ def render_live_view() -> None:
     st.caption(f"Trial {trial['trial_id']} · {trial['scenario']} · planned fault tick {trial['fault_onset_tick']}")
     if st.button("Refresh shared twin state"):
         websocket_url = server_url.replace("https://", "wss://").replace("http://", "ws://") + "/ws"
+        if api_token:
+            websocket_url = f"{websocket_url}?token={quote(api_token, safe='')}"
         try:
             with connect(websocket_url, open_timeout=3, close_timeout=1) as websocket:
                 state = json.loads(websocket.recv(timeout=3))
@@ -248,6 +283,39 @@ def render_live_view() -> None:
         first.metric("Winding estimate", f"{state['estimated_thermal']['winding_C']:.1f} °C")
         second.metric("Forecast +30 s", f"{state['prediction']['winding_30s_C']:.1f} °C")
         third.metric("Forecast +60 s", f"{state['prediction']['winding_60s_C']:.1f} °C")
+        security = state.get("security") or {}
+        security_status = security.get("status", "ok")
+        if security_status == "fail_safe":
+            stop = security.get("fail_safe") or {}
+            st.error(
+                "Security fail-safe engaged: "
+                f"{stop.get('reason', 'trial stopped')}"
+            )
+        elif security_status == "blocked":
+            last_event = security.get("last_event") or {}
+            st.warning(
+                f"Security boundary blocked {security.get('denied', 0)} event(s). "
+                f"Last rule: {last_event.get('rule', 'unknown')} "
+                f"({last_event.get('detail', 'no detail')})"
+            )
+        else:
+            st.caption("Security: all commands and telemetry accepted")
+        cyber = state.get("cyber") or {}
+        cyber_diagnosis = cyber.get("diagnosis", "none")
+        if cyber.get("alert"):
+            st.error(
+                "Cyber-physical alert: "
+                f"{cyber_diagnosis} · {cyber.get('attack_kind') or 'unclassified'} "
+                f"· risk {float(cyber.get('risk', 0.0)):.2f} "
+                f"({cyber.get('reason', 'no detail')})"
+            )
+        elif cyber_diagnosis == "suspect":
+            st.warning(
+                "Cyber-physical: residual drift under observation "
+                f"(risk {float(cyber.get('risk', 0.0)):.2f})"
+            )
+        else:
+            st.caption("Cyber-physical: consistent with command and twin model")
         st.json(state)
         action = st.selectbox("Operator response", ["continue", "derate", "shutdown"], key="live_action")
         if st.button("Submit response"):
@@ -259,7 +327,12 @@ def render_live_view() -> None:
                 "client_timestamp": time.time(),
             }
             try:
-                response = requests.post(f"{server_url}/respond", json=body, timeout=5)
+                response = requests.post(
+                    f"{server_url}/respond",
+                    json=body,
+                    headers=auth_headers,
+                    timeout=5,
+                )
                 response.raise_for_status()
                 st.success(f"Response recorded: {response.json()['correct']}")
             except requests.RequestException as error:

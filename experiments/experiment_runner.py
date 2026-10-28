@@ -1087,6 +1087,22 @@ def run_experiment(
                 ),
 
                 # -------------------------------------------------------
+                # Cyber-physical detector (no cyber injection in batch mode)
+                # -------------------------------------------------------
+
+                "cyber_attack_active": False,
+                "cyber_alert": bool(result.cyber.alert),
+                "cyber_risk": float(result.cyber.risk_score),
+                "cyber_diagnosis": result.cyber.diagnosis,
+                "cyber_attack_kind": result.cyber.attack_kind,
+                "cyber_rule": result.cyber.reason,
+                "cyber_cusum": float(result.cyber.cusum_score),
+                "cyber_replay_detected": bool(result.cyber.replay_detected),
+                "cyber_network_score": float(result.cyber.network_score),
+                "cyber_twin_score": float(result.cyber.twin_score),
+                "cyber_physics_score": float(result.cyber.physics_score),
+
+                # -------------------------------------------------------
                 # Fault severity
                 # -------------------------------------------------------
 

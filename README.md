@@ -7,9 +7,15 @@ motor plant, its FMU runtime, physical-fault experiments, the existing twin
 and controllers, optional BaSyx AAS synchronization, and a live operator-study
 server/UI.
 
-Cyberattacks, Modbus monitoring, anomaly detection, cyber-versus-physical
-diagnosis, risk scoring, command prevention, and ML are not implemented. Do not
-interpret physical fault profiles as cyberattack scenarios.
+Live cyberattack injection, a cyber-physical detector with
+cyber-versus-physical diagnosis and detection metrics, and audit/auth hardening
+are implemented for the simulated plant. Modbus/OPC UA device transports,
+authenticated telemetry frames, ML models, and autonomous
+`ALLOW`/`MODIFY`/`BLOCK` policies remain future work. The command/telemetry
+security boundary (`communication/security.py`), audit trail, and live server
+controls are documented in [docs/architecture.md](docs/architecture.md) and
+[docs/threat-model.md](docs/threat-model.md). Do not interpret physical fault
+profiles as cyberattack scenarios.
 
 ## Motor and Scope
 
@@ -32,7 +38,7 @@ provenance and limitations.
 Twin pipeline / controller
           |
           v
-CommunicationInterface  <- future SecurityAwareCommunication wrapper
+CommunicationInterface  <- policy + audit (PlantCommunication)
           |
 SimulatedCommunication  <- future PLC / Modbus TCP transport
           |
@@ -230,13 +236,45 @@ simulation-only injected severity.
 
 ## Cybersecurity Work Starts Here
 
-The intended first cybersecurity component is a `SecurityAwareCommunication`
-adapter implementing `CommunicationInterface` and wrapping the transport used
-by the experiment/server. It can observe `PlantState` and `ControlCommand`
-without changing the FMU, estimator, or controller interfaces. Later work may
-add Modbus/device adapters, cyber-vs-physical diagnosis, what-if simulation,
-risk policy, and `ALLOW`/`MODIFY`/`BLOCK`/`SAFE-STATE` decisions. None of those
-algorithms or attack scenarios are present yet.
+The transport boundary enforces command and telemetry policy, the shared
+pipeline runs cyber-physical detection, and the live server is token-protected
+when configured. See [`docs/architecture.md`](docs/architecture.md) and the
+[`docs/threat-model.md`](docs/threat-model.md) threat matrix.
+
+- `communication/security.py` — command allowlist, bounds, freshness, replay
+  guard, HMAC-SHA256 signing, metadata limits, telemetry plausibility and
+  frame-replay checks. `CommandSecurityPolicy.from_env()` loads a signing key
+  from `CYBER_RANGE_COMMAND_SIGNING_KEY`; with `security.require_signature` the
+  server refuses to start unsigned.
+- `communication/audit.py` — bounded security events with an append-only
+  `results/security/*.jsonl` sink.
+- `cybersecurity/digital_twin_detector.py` — network, speed, thermal, frame,
+  power-balance, replay, and CUSUM signals with persistence/warmup debounce and
+  `cyber` / `physical` / `suspect` / `none` diagnosis. Every live cycle carries a
+  `cyber` block (alert, risk, diagnosis, attack kind, residuals).
+- `cybersecurity/cyber_attacks.py` — live telemetry/command injection
+  (`unauthorized_command`, `command_tampering`, `sensor_spoofing`,
+  `false_data_injection`, `gradual_manipulation`, `replay`) used by the live
+  server and covered by tests. Cyber ground truth is written only to
+  `results/security/<trial>_detection.json`, never to the broadcast state.
+- `cybersecurity/metrics.py` — precision, recall, F1, false-positive rate, and
+  detection latency per trial.
+- `server/live_server.py` — every rejection is audited, surfaced in the state
+  payload (`security` block), `/health`, and the UI; a rejection engages a
+  fail-safe stop instead of leaving the drive on the last setpoint. Mutating
+  endpoints require `Authorization: Bearer $CYBER_RANGE_API_TOKEN` when that
+  variable is set; the WebSocket accepts `?token=` or the same header. FMU
+  paths must resolve under `models/`, `trial_id` must be a UUID, and request
+  bounds are validated.
+- `integration/basyx_bridge.py` — host allowlist, HTTPS for non-loopback
+  endpoints, optional `CYBER_RANGE_BASYX_TOKEN`, TLS verification, and redirect
+  refusal.
+- `ui/app.py` — live cyber alert/diagnosis display and a token field for remote
+  server control.
+
+Modbus/OPC UA adapters, authenticated telemetry frames, ML detection, and
+autonomous command-modification policies remain future work. The detector
+reports pure thermal/mechanical residuals as `physical`, not as cyberattacks.
 
 When hardware is available, implement `HardwarePlant` and a PLC/VFD
 communication adapter that satisfy the existing contracts. Replace
@@ -251,6 +289,10 @@ twin pipeline, experiment metrics, and future security adapter.
   thermal limits for a physical asset.
 - No radial vibration or mechanical-unbalance behavior is modeled.
 - BaSyx uses in-memory development services and is not a real-time channel.
+- Telemetry integrity is plausibility + frame-replay based; state frames are not
+  cryptographically authenticated.
+- The live server API bearer token is optional on loopback; non-loopback
+  deployments must set `CYBER_RANGE_API_TOKEN` and terminate TLS.
 - The server/UI live trial includes an operator response oracle; it is separate
   from plant state and is not a cybersecurity prevention engine.
 - `results/` and FMU binaries are ignored by Git; retain external copies of

@@ -10,9 +10,36 @@
     "monotonic_tick_timestamp_ns": {"type": "integer", "minimum": 0},
     "simulation_time_s": {"type": "number", "minimum": 0},
     "scenario": {"type": "string"},
+    "security": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {"enum": ["ok", "blocked", "fail_safe"]},
+        "total": {"type": "integer", "minimum": 0},
+        "denied": {"type": "integer", "minimum": 0},
+        "last_event": {"type": ["object", "null"]},
+        "fail_safe": {"type": ["object", "null"]},
+        "recent_events": {"type": "array", "items": {"type": "object"}}
+      }
+    },
     "measurements": {"type": "object", "additionalProperties": {"type": "number"}},
     "estimated_thermal": {"type": "object"},
     "faults": {"type": "object"},
+    "cyber": {
+      "type": "object",
+      "required": ["alert", "risk", "diagnosis"],
+      "properties": {
+        "alert": {"type": "boolean"},
+        "risk": {"type": "number", "minimum": 0, "maximum": 1},
+        "diagnosis": {"enum": ["none", "suspect", "cyber", "physical"]},
+        "attack_kind": {"type": "string"},
+        "reason": {"type": "string"},
+        "cusum": {"type": "number", "minimum": 0},
+        "replay_detected": {"type": "boolean"},
+        "scores": {"type": "object"},
+        "residuals": {"type": "object"}
+      }
+    },
     "severity": {"type": "object", "required": ["overall", "band"]},
     "prediction": {"type": "object", "required": ["winding_30s_C", "winding_60s_C"]},
     "controller": {"type": "object", "required": ["operating_mode", "load_command_pu", "cooling_command_pu"]},

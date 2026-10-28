@@ -9,6 +9,12 @@ from uuid import uuid4
 from control.adaptive_controller import FaultAwareAdaptiveController
 from control.baseline_controller import BaselineThresholdController
 from control.constrained_adaptive_controller import ConstrainedAdaptiveController
+from communication.security import sign_command
+from cybersecurity.digital_twin_detector import (
+    CyberPhysicalDetector,
+    CyberPhysicalEvidence,
+    network_command_score,
+)
 from twin.fault_detector import FaultDetection, FaultDetector
 from twin.fault_severity import estimate_fault_severity
 from twin.predictor import ThermalForecast, ThermalPredictor
@@ -80,6 +86,7 @@ class PipelineResult:
     controller_derating_fraction: float
     sensor_reliability: float
     cooling_effectiveness_estimate: float
+    cyber: CyberPhysicalEvidence
     timings: PipelineTimings
 
 
@@ -219,10 +226,12 @@ class TwinPipeline:
         self,
         controller_name: str = "constrained",
         config: PipelineConfig | None = None,
+        signing_key: bytes | None = None,
     ) -> None:
         if controller_name not in {"baseline", "adaptive", "constrained"}:
             raise ValueError(f"Unknown controller: {controller_name}")
         self.controller_name = controller_name
+        self.signing_key = signing_key
         self.command_namespace = uuid4().hex
         self.command_sequence = 0
         self.config = config or PipelineConfig()
@@ -241,6 +250,11 @@ class TwinPipeline:
         )
         self.predictor = ThermalPredictor(self.estimator)
         self.detector = self._new_detector()
+        self.cyber = CyberPhysicalDetector(
+            alert_threshold=0.70,
+            persistence_cycles=2,
+            warmup_cycles=4,
+        )
         self.baseline = BaselineThresholdController(
             self.config.minimum_load_pu,
             self.config.reference_load_pu,
@@ -287,6 +301,7 @@ class TwinPipeline:
         twin_values = self.twin_measurement(measurement)
         self.estimator.initialize_from_measurement(twin_values)
         self.detector = self._new_detector()
+        self.cyber.reset()
         self.adaptive.previous_load = self.config.reference_load_pu
         self.constrained.reset()
         self.cooling_effectiveness_estimate = 1.0
@@ -319,6 +334,16 @@ class TwinPipeline:
             min(1.0, 1.0 - float(severity["cooling_degradation"])),
         )
         timings.fault_detection_latency_ms = (time.perf_counter() - started) * 1000.0
+
+        started = time.perf_counter()
+        cyber_evidence = self.cyber.evaluate(
+            measurement=twin_values,
+            estimate=estimate,
+            command=previous_command,
+            rated_speed_rpm=self.config.rated_speed_rpm,
+            network_anomaly_score=network_command_score(previous_command),
+        )
+        timings.fault_detection_latency_ms += (time.perf_counter() - started) * 1000.0
 
         started = time.perf_counter()
         forecast = self.predictor.predict(
@@ -376,8 +401,16 @@ class TwinPipeline:
             command_id=(
                 f"{self.command_namespace}:{self.command_sequence}"
             ),
-            source=f"controller:{self.controller_name}",
+            # `source` is a trust role checked by the transport allowlist; the
+            # concrete controller identity travels as signed metadata instead.
+            source="controller",
+            metadata={**command.metadata, "controller": self.controller_name},
         )
+        if self.signing_key is not None:
+            command = replace(
+                command,
+                signature=sign_command(command, self.signing_key),
+            )
         timings.controller_latency_ms = (time.perf_counter() - started) * 1000.0
 
         if mode == "EMERGENCY":
@@ -413,5 +446,6 @@ class TwinPipeline:
             controller_derating_fraction=derating,
             sensor_reliability=sensor_reliability,
             cooling_effectiveness_estimate=self.cooling_effectiveness_estimate,
+            cyber=cyber_evidence,
             timings=timings,
         )

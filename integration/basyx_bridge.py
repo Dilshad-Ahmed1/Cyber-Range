@@ -2,12 +2,28 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import os
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
+
+
+BASYX_TOKEN_ENV = "CYBER_RANGE_BASYX_TOKEN"
+BASYX_ALLOWED_HOSTS_ENV = "CYBER_RANGE_BASYX_ALLOWED_HOSTS"
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _configured_allowed_hosts() -> set[str]:
+    raw = os.environ.get(BASYX_ALLOWED_HOSTS_ENV, "")
+    configured = {
+        host.strip() for host in raw.split(",") if host.strip()
+    }
+    return configured or set(LOOPBACK_HOSTS)
+
 
 
 class BaSyxBridge:
@@ -40,15 +56,43 @@ class BaSyxBridge:
         config_path: str | Path = "config/motor_aas_definition.json",
         timeout_s: float = 3.0,
         allowed_hosts: set[str] | None = None,
+        token: str | None = None,
+        verify: bool | str = True,
     ) -> None:
 
         self.base_url = host.rstrip("/")
         parsed_host = urlparse(self.base_url)
-        if parsed_host.scheme != "http" or not parsed_host.netloc:
-            raise ValueError("BaSyx host must be an absolute http URL")
-        if allowed_hosts is not None and parsed_host.hostname not in allowed_hosts:
+        if parsed_host.scheme not in {"http", "https"} or not parsed_host.netloc:
+            raise ValueError("BaSyx host must be an absolute http(s) URL")
+        if parsed_host.username or parsed_host.password:
+            raise ValueError("BaSyx host must not embed credentials")
+        if parsed_host.query or parsed_host.fragment:
+            raise ValueError("BaSyx host must not include a query or fragment")
+        if not math.isfinite(float(timeout_s)) or not 0.0 < float(timeout_s) <= 30.0:
+            raise ValueError("BaSyx timeout_s must be between 0 and 30 seconds")
+
+        allowlist = (
+            set(allowed_hosts)
+            if allowed_hosts is not None
+            else _configured_allowed_hosts()
+        )
+        if parsed_host.hostname not in allowlist:
             raise ValueError("BaSyx host is not allowlisted")
+        if (
+            parsed_host.scheme == "http"
+            and parsed_host.hostname not in LOOPBACK_HOSTS
+        ):
+            raise ValueError(
+                "plain http is only allowed for loopback BaSyx hosts; "
+                "use https for remote endpoints"
+            )
+
         self.timeout_s = float(timeout_s)
+        self.token = (
+            token
+            if token is not None
+            else (os.environ.get(BASYX_TOKEN_ENV, "").strip() or None)
+        )
 
         self.session = requests.Session()
         self.session.headers.update(
@@ -57,6 +101,10 @@ class BaSyxBridge:
                 "Content-Type": "application/json",
             }
         )
+        if self.token:
+            self.session.headers["Authorization"] = f"Bearer {self.token}"
+        # Verify TLS by default; a path string enables a private CA bundle.
+        self.session.verify = verify
 
         self.config_path = Path(
             config_path
@@ -147,12 +195,20 @@ class BaSyxBridge:
         **kwargs: Any,
     ) -> requests.Response:
 
-        return self.session.request(
+        kwargs.setdefault("allow_redirects", False)
+        response = self.session.request(
             method=method,
             url=url,
             timeout=self.timeout_s,
             **kwargs,
         )
+        if response.is_redirect or response.is_permanent_redirect:
+            # A redirect can silently move telemetry (and the bearer token)
+            # to a host outside the allowlist.
+            raise RuntimeError(
+                "BaSyx endpoint attempted a redirect; refusing to follow"
+            )
+        return response
 
     # ------------------------------------------------------------------
     # Health check

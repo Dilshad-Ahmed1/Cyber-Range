@@ -108,3 +108,34 @@ basyx:
   environment_url: "http://localhost:8081"
   snapshot_period_s: 10.0
   persistence: in_memory
+
+security:
+  # The signing key is never stored in this file. Set
+  # CYBER_RANGE_COMMAND_SIGNING_KEY (base64 or hex, >= 16 bytes) to enable
+  # command signing. With require_signature, the server refuses to start a
+  # trial that would run unsigned.
+  require_signature: false
+  audit_dir: "results/security"
+  max_retained_events: 1000
+  max_retained_states: 20000
+  max_websocket_clients: 32
+
+cyber_attacks:
+  # Telemetry/command attack scenarios available to the live trial server.
+  # Magnitudes are in the target signal's units (degC, rpm, per-unit load).
+  default_duration_s: 300.0
+  quiet_window_s: [60.0, 120.0]
+  scenarios:
+    unauthorized_command:
+      magnitude: 0.30
+    command_tampering:
+      magnitude: 0.30
+    sensor_spoofing:
+      magnitude: 12.0
+    false_data_injection:
+      magnitude: 250.0
+    gradual_manipulation:
+      magnitude: 0.25
+      duration_s: 300.0
+    replay:
+      duration_s: 120.0

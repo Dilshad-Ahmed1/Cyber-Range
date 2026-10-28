@@ -15,6 +15,7 @@ def build_state(
     scenario: str,
     measurement: dict[str, float],
     result: PipelineResult,
+    security: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the one payload shared by WebSocket, VR, and live UI clients."""
     return {
@@ -23,6 +24,7 @@ def build_state(
         "monotonic_tick_timestamp_ns": time.monotonic_ns(),
         "simulation_time_s": float(simulation_time_s),
         "scenario": scenario,
+        "security": security or {"status": "ok"},
         "measurements": {key: float(value) for key, value in measurement.items()},
         "estimated_thermal": {
             "winding_C": result.estimate.estimated_winding_C,
@@ -39,6 +41,26 @@ def build_state(
             "thermal_warning": result.detection.thermal_warning,
             "alarm": result.detection.alarm,
             "primary_fault": result.detection.primary_fault,
+        },
+        "cyber": {
+            "alert": result.cyber.alert,
+            "risk": result.cyber.risk_score,
+            "diagnosis": result.cyber.diagnosis,
+            "attack_kind": result.cyber.attack_kind,
+            "reason": result.cyber.reason,
+            "cusum": result.cyber.cusum_score,
+            "replay_detected": result.cyber.replay_detected,
+            "scores": {
+                "network": result.cyber.network_score,
+                "twin": result.cyber.twin_score,
+                "physics": result.cyber.physics_score,
+                "combined": result.cyber.combined_score,
+            },
+            "residuals": {
+                "speed_pu": result.cyber.speed_residual_pu,
+                "temperature_C": result.cyber.temperature_residual_C,
+                "power_balance_pu": result.cyber.physics_residual_pu,
+            },
         },
         "severity": {
             "sensor_bias": result.severity["sensor_bias"],

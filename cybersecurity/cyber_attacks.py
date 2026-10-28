@@ -9,6 +9,7 @@ from plant.interface import ControlCommand
 
 class CyberAttackKind(StrEnum):
     UNAUTHORIZED_COMMAND = "unauthorized_command"
+    COMMAND_TAMPERING = "command_tampering"
     SENSOR_SPOOFING = "sensor_spoofing"
     REPLAY = "replay"
     FALSE_DATA_INJECTION = "false_data_injection"
@@ -48,6 +49,14 @@ def attack_command(
             requested_speed_pu=min(1.0, max(0.0, command.requested_speed_pu + profile.magnitude)),
             source="attacker",
             command_id=f"unauthorized-{command.command_id or time_s}",
+        )
+
+    if profile.kind is CyberAttackKind.COMMAND_TAMPERING:
+        return replace(
+            command,
+            load_torque_pu=min(1.0, max(0.0, command.load_torque_pu + profile.magnitude)),
+            command_id=f"tampered-{command.command_id or time_s}",
+            metadata={**command.metadata, "cyber_attack": profile.kind.value},
         )
 
     if profile.kind in {

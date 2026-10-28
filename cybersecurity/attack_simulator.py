@@ -25,19 +25,20 @@ class AttackDefinition:
     target: str
     prevention: str
     detection: str
+    mitre_ics: tuple[str, ...] = ()
 
 
 ATTACK_CATALOG = (
-    AttackDefinition(AttackKind.COMMAND_INJECTION, "actuator command", "source allowlist and actuator bounds", "rejected command audit"),
-    AttackDefinition(AttackKind.REPLAY, "command or telemetry frame", "monotonic timestamps and unique IDs", "freshness failure"),
-    AttackDefinition(AttackKind.MITM_COMMAND_TAMPERING, "command frame", "HMAC-SHA256 command signature", "signature failure"),
-    AttackDefinition(AttackKind.SENSOR_SPOOFING, "motor telemetry", "state plausibility validation and model residuals", "fault detector residual"),
-    AttackDefinition(AttackKind.STALE_TELEMETRY, "sensor stream", "monotonic telemetry timestamps", "stale telemetry alarm"),
-    AttackDefinition(AttackKind.DOS_FLOOD, "control transport", "duplicate-cycle rejection and deadline monitoring", "deadline/failure metrics"),
-    AttackDefinition(AttackKind.UNSAFE_AAS_WRITE, "digital-twin properties", "AAS schema allowlist and finite values", "write rejection"),
-    AttackDefinition(AttackKind.PHYSICAL_FAULT_MASQUERADE, "thermal/mechanical state", "independent state estimation and conservative derating", "persistent residual diagnosis"),
-    AttackDefinition(AttackKind.CREDENTIAL_ENDPOINT_REDIRECT, "BaSyx endpoint", "HTTPS validation, host allowlist, bearer auth", "endpoint validation failure"),
-    AttackDefinition(AttackKind.NON_FINITE_PAYLOAD, "commands/telemetry", "finite-number validation", "payload rejection"),
+    AttackDefinition(AttackKind.COMMAND_INJECTION, "actuator command", "source allowlist and actuator bounds", "rejected command audit", ("T0855", "T0836")),
+    AttackDefinition(AttackKind.REPLAY, "command or telemetry frame", "monotonic timestamps and unique IDs", "freshness failure", ("T0830", "T0856")),
+    AttackDefinition(AttackKind.MITM_COMMAND_TAMPERING, "command frame", "HMAC-SHA256 command signature", "signature failure", ("T0836", "T0842")),
+    AttackDefinition(AttackKind.SENSOR_SPOOFING, "motor telemetry", "state plausibility validation and model residuals", "fault detector residual", ("T0856", "T0832")),
+    AttackDefinition(AttackKind.STALE_TELEMETRY, "sensor stream", "monotonic telemetry timestamps", "stale telemetry alarm", ("T0856", "T0814")),
+    AttackDefinition(AttackKind.DOS_FLOOD, "control transport", "duplicate-cycle rejection and deadline monitoring", "deadline/failure metrics", ("T0814",)),
+    AttackDefinition(AttackKind.UNSAFE_AAS_WRITE, "digital-twin properties", "AAS schema allowlist and finite values", "write rejection", ("T0836", "T0832")),
+    AttackDefinition(AttackKind.PHYSICAL_FAULT_MASQUERADE, "thermal/mechanical state", "independent state estimation and conservative derating", "persistent residual diagnosis", ("T0856", "T0836")),
+    AttackDefinition(AttackKind.CREDENTIAL_ENDPOINT_REDIRECT, "BaSyx endpoint", "HTTPS validation, host allowlist, bearer auth", "endpoint validation failure", ("T0832", "T0886")),
+    AttackDefinition(AttackKind.NON_FINITE_PAYLOAD, "commands/telemetry", "finite-number validation", "payload rejection", ("T0855", "T0856")),
 )
 
 
