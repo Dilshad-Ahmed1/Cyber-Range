@@ -37,6 +37,30 @@ CYBER_ATTACKS = [
     "gradual_manipulation",
     "replay",
 ]
+CYBER_ATTACK_NOTES = {
+    "unauthorized_command": "Command arrived from an untrusted source or with an out-of-range setpoint",
+    "command_tampering": "Load or speed request changed after the command was signed",
+    "sensor_spoofing": "Reported temperature diverged from the twin's thermal estimate",
+    "false_data_injection": "Telemetry was displaced without a matching process response",
+    "gradual_manipulation": "Small residuals accumulated past the drift threshold",
+    "replay": "A byte-identical telemetry frame was seen again",
+    "power_balance_manipulation": "Reported power balance disagrees with the loss model",
+    "telemetry_or_command_manipulation": "Speed or telemetry diverged while the thermal twin stayed healthy",
+    "thermal_or_sensor_degradation": "Thermal residual is consistent with physical degradation",
+}
+SECURITY_RULE_LABELS = {
+    "replay": "Replayed or duplicate command",
+    "staleness": "Stale command timestamp",
+    "untrusted_source": "Untrusted command source",
+    "signature": "Invalid command signature",
+    "metadata": "Invalid command metadata",
+    "plausibility": "Implausible telemetry",
+    "bounds": "Setpoint outside allowed range",
+    "non_finite": "Non-finite value",
+    "policy": "Policy violation",
+    "fail_safe": "Fail-safe stop",
+}
+CYBER_ALERT_THRESHOLD = 0.70
 
 st.set_page_config(page_title="Induction Twin", page_icon="⚙️", layout="wide")
 
@@ -77,6 +101,19 @@ def inject_style() -> None:
     [data-testid="stAlert"] {color:#f8fafc!important}
     [data-testid="stCode"] pre {color:#edf4fc!important}
     .legend{display:flex;gap:1rem;flex-wrap:wrap;color:#e0eaf5;font-size:.88rem}.dot{display:inline-block;width:.7rem;height:.7rem;border-radius:50%;margin-right:.3rem}
+    .cyber-card{padding:1rem 1.1rem;border:1px solid #426282;border-left-width:5px;border-radius:8px;background:#0d1a2b;min-height:100%}
+    .cyber-kicker{font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:#9fb5c9}
+    .cyber-verdict{font-size:1.5rem;font-weight:700;line-height:1.2;margin:.35rem 0 .15rem}
+    .cyber-sub{font-size:.90rem;color:#dbe8f4;line-height:1.45}
+    .cyber-reason{font-size:.84rem;color:#c2d4e5;margin-top:.6rem;line-height:1.45}
+    .cyber-row{display:flex;justify-content:space-between;gap:.75rem;font-size:.85rem;color:#dbe8f4;margin-top:.55rem}
+    .cyber-bar{height:.5rem;border-radius:999px;background:#1b2b3e;overflow:hidden;margin-top:.2rem}
+    .cyber-bar > span{display:block;height:100%;border-radius:999px}
+    .cyber-panel{padding:.85rem 1rem;border:1px solid #31485f;border-radius:8px;background:#0d1a2b}
+    .cyber-note{font-size:.76rem;color:#9fb5c9;margin-top:.75rem}
+    .cyber-chip{display:inline-block;padding:.14rem .55rem;border-radius:999px;border:1px solid;font-size:.73rem;margin:.45rem .35rem 0 0;white-space:nowrap}
+    .cyber-stat{display:flex;justify-content:space-between;border-top:1px solid #26394d;padding:.4rem 0;font-size:.86rem;color:#dbe8f4}
+    .cyber-stat:first-of-type{border-top:0}
     </style>""", unsafe_allow_html=True)
 
 
@@ -144,6 +181,370 @@ def download_buttons(dataframe: pd.DataFrame, stem: str) -> None:
     first, second = st.columns(2)
     first.download_button("Download CSV", dataframe.to_csv(index=False).encode("utf-8"), f"{stem}.csv", "text/csv", width="stretch")
     second.download_button("Download JSON", dataframe.to_json(orient="records", indent=2).encode("utf-8"), f"{stem}.json", "application/json", width="stretch")
+
+
+def clamp01(value: float) -> float:
+    try:
+        return min(1.0, max(0.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def score_color(value: float) -> str:
+    if value >= CYBER_ALERT_THRESHOLD:
+        return "#ff5d6c"
+    if value >= 0.45:
+        return "#ffb02e"
+    return "#20d7c7"
+
+
+def score_bar(label: str, value: float) -> str:
+    value = clamp01(value)
+    return (
+        f"<div class='cyber-row'><span>{label}</span>"
+        f"<span>{value:.2f}</span></div>"
+        f"<div class='cyber-bar'><span style='width:{value * 100:.1f}%;"
+        f"background:{score_color(value)}'></span></div>"
+    )
+
+
+def verdict_style(alert: bool, diagnosis: str) -> tuple[str, str, str]:
+    """Return (label, accent colour, plain-language description)."""
+    if alert and diagnosis == "cyber":
+        return (
+            "ATTACK SIGNAL",
+            "#ff5d6c",
+            "Independent network, replay, or physics evidence overrides the thermal explanation.",
+        )
+    if alert and diagnosis == "physical":
+        return (
+            "PHYSICAL FAULT",
+            "#ffb02e",
+            "Residual matches thermal or mechanical degradation; no independent cyber evidence.",
+        )
+    if diagnosis == "suspect":
+        return (
+            "UNDER OBSERVATION",
+            "#ffd65c",
+            "Residuals are below the alert threshold but drifting from the twin prediction.",
+        )
+    return (
+        "NOMINAL",
+        "#20d7c7",
+        "Command, telemetry, and the physics-informed twin agree.",
+    )
+
+
+def record_cyber_history(state: dict) -> pd.DataFrame:
+    """Keep a per-trial, per-browser-session history of detector snapshots."""
+    trial = state.get("trial") or {}
+    key = str(trial.get("trial_id") or state.get("scenario") or "trial")
+    history = st.session_state.setdefault("cyber_history", {})
+    rows = history.setdefault(key, [])
+    tick = int(state.get("tick", 0))
+    cyber = state.get("cyber") or {}
+    if not rows or rows[-1]["tick"] != tick:
+        rows.append(
+            {
+                "tick": tick,
+                "simulation_time_s": float(state.get("simulation_time_s", 0.0)),
+                "risk": clamp01(cyber.get("risk", 0.0)),
+                "combined": clamp01((cyber.get("scores") or {}).get("combined", 0.0)),
+                "twin": clamp01((cyber.get("scores") or {}).get("twin", 0.0)),
+                "network": clamp01((cyber.get("scores") or {}).get("network", 0.0)),
+                "physics": clamp01((cyber.get("scores") or {}).get("physics", 0.0)),
+                "cusum": clamp01(cyber.get("cusum", 0.0)),
+                "alert": 1 if cyber.get("alert") else 0,
+            }
+        )
+        del rows[:-2000]
+    return pd.DataFrame(rows)
+
+
+def render_cyber_area(state: dict) -> None:
+    """Render the cyber-physical detection and security-boundary area."""
+    cyber = state.get("cyber") or {}
+    security = state.get("security") or {}
+    scores = cyber.get("scores") or {}
+    residuals = cyber.get("residuals") or {}
+    diagnosis = str(cyber.get("diagnosis", "none"))
+    alert = bool(cyber.get("alert"))
+    risk = clamp01(cyber.get("risk", 0.0))
+    cusum = clamp01(cyber.get("cusum", 0.0))
+    attack_kind = str(cyber.get("attack_kind") or "")
+    label, accent, description = verdict_style(alert, diagnosis)
+
+    st.markdown("### Cyber-physical security")
+    if alert and diagnosis == "physical":
+        st.error(
+            "Physical degradation detected, not classified as a cyberattack. "
+            f"Risk {risk:.2f} · {cyber.get('reason', 'no detail')}"
+        )
+    elif alert:
+        st.error(
+            f"Cyber-physical attack detected · {attack_kind or 'unclassified'} "
+            f"· risk {risk:.2f} · {cyber.get('reason', 'no detail')}"
+        )
+    elif diagnosis == "suspect":
+        st.warning(f"Residual drift under observation · risk {risk:.2f}")
+
+    note = CYBER_ATTACK_NOTES.get(attack_kind, "")
+    chips = []
+    if cyber.get("replay_detected"):
+        chips.append(("<span class='cyber-chip' style='color:#ffb3ba;border-color:#ff5d6c'>replay fingerprint</span>"))
+    if cusum >= 1.0:
+        chips.append(("<span class='cyber-chip' style='color:#ffb3ba;border-color:#ff5d6c'>CUSUM crossed</span>"))
+    if alert:
+        chips.append(("<span class='cyber-chip' style='color:#ffd9a0;border-color:#ffb02e'>persistence confirmed</span>"))
+    verdict_card = (
+        f"<div class='cyber-card' style='border-left-color:{accent}'>"
+        f"<div class='cyber-kicker'>Detection verdict</div>"
+        f"<div class='cyber-verdict' style='color:{accent}'>{label}</div>"
+        f"<div class='cyber-sub'>{description}</div>"
+        f"<div class='cyber-row'><span>Risk score</span><span>{risk:.2f}</span></div>"
+        f"<div class='cyber-bar'><span style='width:{risk * 100:.1f}%;"
+        f"background:{accent}'></span></div>"
+        f"<div class='cyber-sub' style='margin-top:.7rem'>"
+        f"Diagnosis <strong>{diagnosis}</strong>"
+        + (f" · {attack_kind.replace('_', ' ')}" if attack_kind else "")
+        + "</div>"
+        + (f"<div class='cyber-reason'>{note}</div>" if note else "")
+        + "".join(chips)
+        + "</div>"
+    )
+
+    status = str(security.get("status", "ok"))
+    if status == "fail_safe":
+        status_text, status_color = "FAIL-SAFE ENGAGED", "#ff5d6c"
+    elif status == "blocked":
+        status_text, status_color = "ENFORCING", "#ffb02e"
+    else:
+        status_text, status_color = "ALL CHECKS PASSED", "#20d7c7"
+    last_event = security.get("last_event") or {}
+    last_rule = SECURITY_RULE_LABELS.get(
+        str(last_event.get("rule", "")), str(last_event.get("rule", "")) or "none"
+    )
+    fail_safe = security.get("fail_safe") or {}
+    boundary_card = (
+        f"<div class='cyber-card' style='border-left-color:{status_color}'>"
+        f"<div class='cyber-kicker'>Command &amp; telemetry boundary</div>"
+        f"<div class='cyber-verdict' style='color:{status_color};font-size:1.15rem'>{status_text}</div>"
+        f"<div class='cyber-stat'><span>Events checked</span><span>{int(security.get('total', 0))}</span></div>"
+        f"<div class='cyber-stat'><span>Rejected</span><span style='color:{'#ff5d6c' if security.get('denied', 0) else '#dbe8f4'}'>"
+        f"{int(security.get('denied', 0))}</span></div>"
+        f"<div class='cyber-stat'><span>Last rule</span><span>{last_rule}</span></div>"
+        + (
+            f"<div class='cyber-reason' style='color:#ffb3ba'>Stopped: {fail_safe.get('reason', 'unspecified')}</div>"
+            if fail_safe
+            else ""
+        )
+        + "</div>"
+    )
+
+    left, right = st.columns([1.15, 1])
+    with left:
+        st.markdown(verdict_card, unsafe_allow_html=True)
+    with right:
+        st.markdown(boundary_card, unsafe_allow_html=True)
+
+    signal_col, residual_col = st.columns([1.2, 1])
+    with signal_col:
+        st.markdown("#### Detector signals")
+        bars = "".join(
+            score_bar(name, value)
+            for name, value in [
+                ("Network", scores.get("network", 0.0)),
+                ("Twin model", scores.get("twin", 0.0)),
+                ("Physics balance", scores.get("physics", 0.0)),
+                ("Combined", scores.get("combined", 0.0)),
+                ("CUSUM drift", cusum),
+            ]
+        )
+        st.markdown(
+            f"<div class='cyber-panel'>{bars}"
+            f"<div class='cyber-note'>Alert threshold {CYBER_ALERT_THRESHOLD:.2f} · "
+            "alerts require two consecutive cycles after warmup</div></div>",
+            unsafe_allow_html=True,
+        )
+    with residual_col:
+        st.markdown("#### Residuals")
+        st.metric(
+            "Speed vs command",
+            f"{float(residuals.get('speed_pu', 0.0)):.3f} pu",
+            border=True,
+        )
+        st.metric(
+            "Sensor vs observer",
+            f"{float(residuals.get('temperature_C', 0.0)):.1f} °C",
+            border=True,
+        )
+        st.metric(
+            "Power balance",
+            f"{float(residuals.get('power_balance_pu', 0.0)):.3f} pu",
+            border=True,
+        )
+
+    history = record_cyber_history(state)
+    if len(history) > 1:
+        st.markdown("#### Detection history")
+        chart = history.set_index("simulation_time_s")[
+            ["risk", "combined", "cusum"]
+        ].rename(
+            columns={
+                "risk": "Risk",
+                "combined": "Combined score",
+                "cusum": "CUSUM",
+            }
+        )
+        st.line_chart(chart, height=230)
+        st.caption(
+            f"{len(history)} snapshots recorded in this browser session · "
+            f"threshold {CYBER_ALERT_THRESHOLD:.2f}"
+        )
+    else:
+        st.caption(
+            "Refresh the shared state to build a detection history for this trial."
+        )
+
+    events = security.get("recent_events") or []
+    with st.expander(f"Security audit · {len(events)} recent event(s)"):
+        if events:
+            event_table = pd.DataFrame(
+                [
+                    {
+                        "time (s)": event.get("simulation_time_s"),
+                        "category": event.get("category", ""),
+                        "decision": event.get("decision", ""),
+                        "rule": SECURITY_RULE_LABELS.get(
+                            str(event.get("rule", "")),
+                            str(event.get("rule", "")),
+                        ),
+                        "detail": event.get("detail", ""),
+                    }
+                    for event in reversed(events)
+                ]
+            )
+            st.dataframe(event_table, width="stretch", hide_index=True)
+        else:
+            st.caption("No boundary events retained for this trial.")
+    with st.expander("Raw twin state"):
+        st.json(state)
+
+    trial = state.get("trial") or {}
+    incident = {
+        "schema_version": state.get("schema_version"),
+        "trial_id": trial.get("trial_id"),
+        "scenario": state.get("scenario"),
+        "tick": state.get("tick"),
+        "simulation_time_s": state.get("simulation_time_s"),
+        "cyber": cyber,
+        "security": security,
+        "history": history.to_dict(orient="records"),
+    }
+    st.download_button(
+        "Export incident snapshot",
+        data=json.dumps(incident, indent=2).encode("utf-8"),
+        file_name=f"incident_{trial.get('trial_id') or 'trial'}.json",
+        mime="application/json",
+        icon=":material/download:",
+    )
+
+
+def fetch_live_state(server_url: str, api_token: str) -> str | None:
+    """Read one shared twin frame; return an error message instead of raising."""
+    websocket_url = (
+        server_url.replace("https://", "wss://").replace("http://", "ws://")
+        + "/ws"
+    )
+    if api_token:
+        websocket_url = f"{websocket_url}?token={quote(api_token, safe='')}"
+    try:
+        with connect(websocket_url, open_timeout=3, close_timeout=1) as websocket:
+            state = json.loads(websocket.recv(timeout=3))
+    except Exception as error:
+        return str(error)
+    if not isinstance(state, dict):
+        return "server returned an unexpected payload"
+    st.session_state.live_state = state
+    return None
+
+
+def render_live_state(
+    state: dict,
+    *,
+    server_url: str,
+    auth_headers: dict[str, str],
+) -> None:
+    """Render one shared-state frame, including the cyber area and response."""
+    trial = st.session_state.get("live_trial") or {}
+    st.caption(
+        f"Schema {state.get('schema_version', 'unknown')} · "
+        f"tick {state.get('tick', 0)} · "
+        f"simulation {float(state.get('simulation_time_s', 0.0)):.1f} s"
+    )
+    first, second, third = st.columns(3)
+    severity = state.get("severity") or {}
+    first.metric(
+        "Severity",
+        f"{float(severity.get('overall', 0.0)):.2f} · {severity.get('band', 'unknown')}",
+    )
+    second.metric(
+        "Controller mode",
+        (state.get("controller") or {}).get("operating_mode", "unknown"),
+    )
+    third.metric(
+        "Trial action",
+        (state.get("trial") or {}).get("action_label", "unknown"),
+    )
+    first, second, third = st.columns(3)
+    thermal = state.get("estimated_thermal") or {}
+    prediction = state.get("prediction") or {}
+    first.metric(
+        "Winding estimate",
+        f"{float(thermal.get('winding_C', 0.0)):.1f} °C",
+    )
+    second.metric(
+        "Forecast +30 s",
+        f"{float(prediction.get('winding_30s_C', 0.0)):.1f} °C",
+    )
+    third.metric(
+        "Forecast +60 s",
+        f"{float(prediction.get('winding_60s_C', 0.0)):.1f} °C",
+    )
+
+    render_cyber_area(state)
+
+    action = st.selectbox(
+        "Operator response",
+        ["continue", "derate", "shutdown"],
+        key="live_action",
+    )
+    submitted = st.button("Submit response", icon=":material/send:")
+    if submitted:
+        body = {
+            "participant_id": st.session_state.get("live_participant"),
+            "condition": st.session_state.get("live_condition"),
+            "trial_id": trial.get("trial_id"),
+            "action": action,
+            "client_timestamp": time.time(),
+        }
+        try:
+            response = requests.post(
+                f"{server_url}/respond",
+                json=body,
+                headers=auth_headers,
+                timeout=5,
+            )
+            response.raise_for_status()
+            st.session_state.live_response_ack = (
+                f"Response recorded: {response.json().get('correct')}"
+            )
+        except requests.RequestException as error:
+            st.session_state.live_response_ack = None
+            st.error(f"Could not record the response: {error}")
+    ack = st.session_state.get("live_response_ack")
+    if ack:
+        st.success(ack)
 
 
 def render_live_view() -> None:
@@ -240,6 +641,8 @@ def render_live_view() -> None:
             st.session_state.live_trial = response.json()
             st.session_state.live_participant = participant_id
             st.session_state.live_condition = condition
+            st.session_state.live_state = None
+            st.session_state.live_response_ack = None
             st.success(f"Started trial {st.session_state.live_trial['trial_id']}")
         except requests.RequestException as error:
             detail = (
@@ -260,83 +663,62 @@ def render_live_view() -> None:
         st.info("Start a live trial after launching the Python twin server.")
         return
 
-    st.caption(f"Trial {trial['trial_id']} · {trial['scenario']} · planned fault tick {trial['fault_onset_tick']}")
-    if st.button("Refresh shared twin state"):
-        websocket_url = server_url.replace("https://", "wss://").replace("http://", "ws://") + "/ws"
-        if api_token:
-            websocket_url = f"{websocket_url}?token={quote(api_token, safe='')}"
-        try:
-            with connect(websocket_url, open_timeout=3, close_timeout=1) as websocket:
-                state = json.loads(websocket.recv(timeout=3))
-            st.session_state.live_state = state
-        except Exception as error:
+    st.caption(
+        f"Trial {trial['trial_id']} · {trial['scenario']} · "
+        f"planned fault tick {trial['fault_onset_tick']}"
+    )
+
+    manual_col, auto_col, interval_col = st.columns([1.25, 0.85, 0.9])
+    with manual_col:
+        manual_refresh = st.button(
+            "Refresh shared twin state",
+            width="stretch",
+            icon=":material/refresh:",
+        )
+    with auto_col:
+        auto_refresh = st.toggle("Auto-refresh", value=False)
+    with interval_col:
+        interval_s = st.selectbox(
+            "Interval (s)",
+            [1.0, 2.0, 5.0],
+            index=1,
+            disabled=not auto_refresh,
+        )
+
+    if manual_refresh:
+        error = fetch_live_state(server_url, api_token)
+        if error:
             st.error(f"Could not read the shared WebSocket state: {error}")
 
-    state = st.session_state.get("live_state")
-    if state:
-        st.caption(f"Schema {state['schema_version']} · tick {state['tick']} · simulation {state['simulation_time_s']:.1f} s")
-        first, second, third = st.columns(3)
-        first.metric("Severity", f"{state['severity']['overall']:.2f} · {state['severity']['band']}")
-        second.metric("Controller mode", state["controller"]["operating_mode"])
-        third.metric("Trial action", state["trial"]["action_label"])
-        first, second, third = st.columns(3)
-        first.metric("Winding estimate", f"{state['estimated_thermal']['winding_C']:.1f} °C")
-        second.metric("Forecast +30 s", f"{state['prediction']['winding_30s_C']:.1f} °C")
-        third.metric("Forecast +60 s", f"{state['prediction']['winding_60s_C']:.1f} °C")
-        security = state.get("security") or {}
-        security_status = security.get("status", "ok")
-        if security_status == "fail_safe":
-            stop = security.get("fail_safe") or {}
-            st.error(
-                "Security fail-safe engaged: "
-                f"{stop.get('reason', 'trial stopped')}"
+    if auto_refresh:
+
+        @st.fragment(run_every=float(interval_s))
+        def live_monitor() -> None:
+            error = fetch_live_state(server_url, api_token)
+            if error:
+                st.error(f"Could not read the shared WebSocket state: {error}")
+                return
+            state = st.session_state.get("live_state")
+            if not state:
+                st.info("Waiting for the first twin state…")
+                return
+            render_live_state(
+                state,
+                server_url=server_url,
+                auth_headers=auth_headers,
             )
-        elif security_status == "blocked":
-            last_event = security.get("last_event") or {}
-            st.warning(
-                f"Security boundary blocked {security.get('denied', 0)} event(s). "
-                f"Last rule: {last_event.get('rule', 'unknown')} "
-                f"({last_event.get('detail', 'no detail')})"
-            )
-        else:
-            st.caption("Security: all commands and telemetry accepted")
-        cyber = state.get("cyber") or {}
-        cyber_diagnosis = cyber.get("diagnosis", "none")
-        if cyber.get("alert"):
-            st.error(
-                "Cyber-physical alert: "
-                f"{cyber_diagnosis} · {cyber.get('attack_kind') or 'unclassified'} "
-                f"· risk {float(cyber.get('risk', 0.0)):.2f} "
-                f"({cyber.get('reason', 'no detail')})"
-            )
-        elif cyber_diagnosis == "suspect":
-            st.warning(
-                "Cyber-physical: residual drift under observation "
-                f"(risk {float(cyber.get('risk', 0.0)):.2f})"
+
+        live_monitor()
+    else:
+        state = st.session_state.get("live_state")
+        if state:
+            render_live_state(
+                state,
+                server_url=server_url,
+                auth_headers=auth_headers,
             )
         else:
-            st.caption("Cyber-physical: consistent with command and twin model")
-        st.json(state)
-        action = st.selectbox("Operator response", ["continue", "derate", "shutdown"], key="live_action")
-        if st.button("Submit response"):
-            body = {
-                "participant_id": st.session_state.live_participant,
-                "condition": st.session_state.live_condition,
-                "trial_id": trial["trial_id"],
-                "action": action,
-                "client_timestamp": time.time(),
-            }
-            try:
-                response = requests.post(
-                    f"{server_url}/respond",
-                    json=body,
-                    headers=auth_headers,
-                    timeout=5,
-                )
-                response.raise_for_status()
-                st.success(f"Response recorded: {response.json()['correct']}")
-            except requests.RequestException as error:
-                st.error(f"Could not record the response: {error}")
+            st.info("Refresh the shared state to begin monitoring.")
 
 
 def show_motor(dataframe: pd.DataFrame) -> None:

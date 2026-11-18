@@ -233,6 +233,7 @@ class LiveSession:
         self.detection_summary: dict[str, Any] | None = None
         self.security_dir = Path("results/security")
         self._replay_buffer: deque[dict[str, float]] = deque(maxlen=24)
+        self._replay_reference: dict[str, float] | None = None
         self._attack_applied = False
 
     async def start(self, request: StartTrialRequest) -> dict[str, Any]:
@@ -285,6 +286,7 @@ class LiveSession:
         self.detection_samples = []
         self.detection_summary = None
         self._replay_buffer.clear()
+        self._replay_reference = None
         self._attack_applied = False
         quiet = trial_config.get("quiet_window_s", [30.0, 60.0])
         trial_hash = int.from_bytes(
@@ -514,7 +516,15 @@ class LiveSession:
             return measurement
         if not self.cyber_profile.active(simulation_time_s):
             return measurement
-        reference = self._replay_buffer[0] if self._replay_buffer else None
+        if self.cyber_profile.kind is CyberAttackKind.REPLAY:
+            # A real replay resends one captured frame, not a rolling window
+            # of different old frames. A fixed reference keeps the fingerprint
+            # and timestamp stable so the detector can classify it.
+            if self._replay_reference is None:
+                self._replay_reference = dict(self._replay_buffer[0])
+            reference = self._replay_reference
+        else:
+            reference = None
         return attack_measurement(
             measurement,
             self.cyber_profile,
@@ -689,20 +699,29 @@ async def security_headers(request: Request, call_next):
             "Content-Security-Policy",
             "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         )
-    if request.url.path in {"/health", "/trials/start", "/trials/stop", "/respond"}:
+    if request.url.path in {
+        "/health",
+        "/trials/start",
+        "/trials/stop",
+        "/trials/detection",
+        "/respond",
+    }:
         response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    """Unauthenticated liveness probe: status only, never study ground truth."""
     running = bool(session.task and not session.task.done())
-    detection = session.detection_summary or {}
-    # /health is intentionally unauthenticated: publish counts/status, but not
-    # recent event details, command fingerprints, or local sink paths.
+    # Keep boundary counts for situational awareness, but no event details,
+    # fail-safe reasons, or detection/confusion-matrix metrics. Detection
+    # metrics are ground truth for the operator study and must not be
+    # reachable without the control token.
     security = session.security_snapshot()
     security.pop("recent_events", None)
     security.pop("last_event", None)
+    security.pop("fail_safe", None)
     return {
         "running": running,
         "tick": session.tick,
@@ -711,14 +730,38 @@ async def health() -> dict[str, Any]:
         "schema_version": "twin_state_v1",
         "auth_required": configured_api_token() is not None,
         "security": security,
+    }
+
+
+@app.get("/trials/detection", dependencies=[Depends(require_api_token)])
+async def detection_metrics() -> dict[str, Any]:
+    """Token-protected detection summary for researchers and study analysis."""
+    summary = session.detection_summary
+    if summary is None and session.detection_samples:
+        summary = summarize_detection(session.detection_samples)
+    summary = summary or {}
+    security = session.security_snapshot()
+    security.pop("recent_events", None)
+    security.pop("last_event", None)
+    security.pop("fail_safe", None)
+    return {
+        "trial_id": session.trial_id or None,
+        "scenario": session.scenario if session.trial_id else None,
+        "running": bool(session.task and not session.task.done()),
         "detection": {
-            "samples": detection.get("samples", len(session.detection_samples)),
-            "true_positive": detection.get("true_positive"),
-            "false_positive": detection.get("false_positive"),
-            "recall": detection.get("recall"),
-            "precision": detection.get("precision"),
-            "latency_ticks": detection.get("detection_latency_ticks"),
+            "samples": summary.get("samples", len(session.detection_samples)),
+            "attacked_samples": summary.get("attacked_samples"),
+            "alert_samples": summary.get("alert_samples"),
+            "true_positive": summary.get("true_positive"),
+            "false_positive": summary.get("false_positive"),
+            "false_negative": summary.get("false_negative"),
+            "precision": summary.get("precision"),
+            "recall": summary.get("recall"),
+            "f1": summary.get("f1"),
+            "false_positive_rate": summary.get("false_positive_rate"),
+            "detection_latency_ticks": summary.get("detection_latency_ticks"),
         },
+        "security": security,
     }
 
 

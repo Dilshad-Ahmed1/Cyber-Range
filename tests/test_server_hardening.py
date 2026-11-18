@@ -91,6 +91,49 @@ def test_health_does_not_leak_audit_details(client):
         session.audit = SecurityAuditLog()
 
 
+def test_health_does_not_expose_detection_metrics_or_fail_safe(client):
+    session.detection_summary = {
+        "samples": 10,
+        "true_positive": 4,
+        "false_positive": 1,
+        "recall": 0.8,
+    }
+    session.security_stop = {"reason": "sensitive boundary detail"}
+    try:
+        payload = client.get("/health").json()
+        assert "detection" not in payload
+        assert "fail_safe" not in payload["security"]
+        serialized = json.dumps(payload)
+        assert "true_positive" not in serialized
+        assert "sensitive boundary detail" not in serialized
+    finally:
+        session.detection_summary = None
+        session.security_stop = None
+
+
+def test_detection_metrics_require_the_control_token(client, monkeypatch):
+    monkeypatch.setenv("CYBER_RANGE_API_TOKEN", "research-token")
+    session.detection_summary = {
+        "samples": 10,
+        "true_positive": 4,
+        "false_positive": 1,
+        "recall": 0.8,
+    }
+    try:
+        assert client.get("/trials/detection").status_code == 401
+        response = client.get(
+            "/trials/detection",
+            headers={"Authorization": "Bearer research-token"},
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["detection"]["samples"] == 10
+        assert payload["detection"]["true_positive"] == 4
+        assert response.headers["Cache-Control"] == "no-store"
+    finally:
+        session.detection_summary = None
+
+
 def test_security_headers_are_added(client):
     response = client.get("/health")
 

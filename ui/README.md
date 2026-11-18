@@ -15,3 +15,9 @@ Start Streamlit in another terminal:
 ```
 
 Select **Live operator study** for the shared WebSocket state and `/respond` workflow. Select **Batch results** to launch experiments and inspect CSV outputs. The Unity/WebXR client must use the same server endpoint and payload contract for controlled comparisons.
+
+The live page renders the `cyber` and `security` blocks as a verdict card,
+boundary card, detector-signal bars, residual metrics, a per-browser detection
+history, a boundary-event table, and an incident-snapshot download. Enable
+**Auto-refresh** to poll `/ws` every 1, 2, or 5 seconds; detection history is
+client-side only and is never added to the broadcast payload.

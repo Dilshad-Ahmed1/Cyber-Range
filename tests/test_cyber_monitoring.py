@@ -86,23 +86,93 @@ def test_replayed_telemetry_is_detected_by_fingerprint():
     command = ControlCommand(requested_speed_pu=1.0)
     measurement = _measurement()
 
+    evidence = None
+    for index in range(3):
+        evidence = detector.evaluate(
+            measurement={**measurement, "timestamp_s": 0.5 * index},
+            estimate=estimate,
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.replay_detected is True
+    assert "replayed telemetry frame" in evidence.reason
+    assert evidence.diagnosis == "cyber"
+    assert evidence.attack_kind == "replay"
+
+
+def test_steady_output_is_not_flagged_as_replay_before_tolerance():
+    detector = _detector(max_identical_frames=2)
+    command = ControlCommand(requested_speed_pu=1.0)
+
+    first = detector.evaluate(
+        measurement={**_measurement(), "timestamp_s": 0.0},
+        estimate=_estimate(),
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+    second = detector.evaluate(
+        measurement={**_measurement(), "timestamp_s": 0.5},
+        estimate=_estimate(),
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+
+    assert first.replay_detected is False
+    assert second.replay_detected is False
+
+
+def test_stale_timestamp_replay_is_detected_immediately():
+    detector = _detector()
+    command = ControlCommand(requested_speed_pu=1.0)
+
+    original = {**_measurement(), "timestamp_s": 10.0}
     detector.evaluate(
-        measurement=measurement,
-        estimate=estimate,
+        measurement=original,
+        estimate=_estimate(),
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+    detector.evaluate(
+        measurement={**_measurement(speed_rpm=1460.0), "timestamp_s": 10.5},
+        estimate=_estimate(),
         command=command,
         rated_speed_rpm=1462.5,
     )
     evidence = detector.evaluate(
-        measurement=measurement,
-        estimate=estimate,
+        measurement=original,
+        estimate=_estimate(),
         command=command,
         rated_speed_rpm=1462.5,
     )
 
     assert evidence.replay_detected is True
-    assert "replayed telemetry frame" in evidence.reason
     assert evidence.diagnosis == "cyber"
     assert evidence.attack_kind == "replay"
+
+
+def test_frozen_sensor_is_not_mistaken_for_a_full_frame_replay():
+    detector = _detector()
+    command = ControlCommand(requested_speed_pu=1.0)
+    evidence = None
+    for index in range(6):
+        evidence = detector.evaluate(
+            measurement={
+                **_measurement(
+                    T_sensor_C=90.0,
+                    speed_rpm=1462.5 + 0.1 * index,
+                ),
+                "timestamp_s": 0.5 * index,
+            },
+            estimate=_estimate(),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.replay_detected is False
+    assert evidence.diagnosis != "cyber"
 
 
 def test_cusum_catches_slow_drift_below_threshold():
@@ -231,6 +301,31 @@ def test_live_session_applies_and_labels_telemetry_attack():
 
     assert before["T_sensor_C"] == MEASUREMENT["T_sensor_C"]
     assert after["T_sensor_C"] == MEASUREMENT["T_sensor_C"] + 12.0
+
+
+def test_live_replay_resends_one_fixed_historical_frame():
+    session = LiveSession()
+    session.step_s = 0.5
+    for index in range(24):
+        session._apply_measurement_attack(
+            {**MEASUREMENT, "timestamp_s": float(index)}, 0.0
+        )
+    session.cyber_profile = CyberAttackProfile(
+        kind=CyberAttackKind.REPLAY,
+        start_time_s=20.0,
+        magnitude=0.0,
+        duration_s=5.0,
+    )
+
+    first = session._apply_measurement_attack(
+        {**MEASUREMENT, "timestamp_s": 20.0}, 20.0
+    )
+    second = session._apply_measurement_attack(
+        {**MEASUREMENT, "timestamp_s": 20.5}, 20.5
+    )
+
+    assert first == second
+    assert first["timestamp_s"] < 20.0
 
 
 def test_live_session_command_tampering_keeps_trusted_source():

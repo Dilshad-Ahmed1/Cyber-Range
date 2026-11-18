@@ -103,11 +103,25 @@ exposes the result as `PipelineResult.cyber` and the `cyber` block of
 - telemetry frame-replay fingerprints
 - CUSUM accumulation for slow drift
 
+Replay detection distinguishes a manipulated frame from steady output: a
+repeat is an immediate replay when the frame timestamp moves backwards or the
+frame reappears out of order. Consecutive identical frames with advancing
+timestamps are tolerated for two cycles, then treated as frozen/looped
+telemetry. This keeps a settling motor from being labelled an attack while
+still catching the live replay scenario, whose frames carry the original
+timestamp.
+
 Alerts require persistence across cycles and are suppressed during warmup. The
 diagnosis is one of `none`, `suspect`, `cyber`, or `physical`; a pure thermal or
 mechanical residual is labelled `physical` so physical degradation is not
 reported as an attack. `cybersecurity/metrics.py` summarizes precision, recall,
 F1, false-positive rate, and detection latency per trial.
+
+The Streamlit operator client renders the `cyber` and `security` blocks as a
+verdict card, boundary card, detector-signal bars, residual metrics, a
+per-browser detection history, a boundary-event table, and an incident-snapshot
+download. With auto-refresh enabled it polls `/ws` every 1, 2, or 5 seconds;
+history is client-side and never written into the broadcast payload.
 
 Live scenarios in `cybersecurity/cyber_attacks.py` can alter commands after
 signing (`command_tampering`, `unauthorized_command`) or telemetry after
@@ -122,7 +136,12 @@ broadcast state.
 - Mutating HTTP routes (`/trials/start`, `/trials/stop`, `/respond`) require a
   constant-time-compared bearer token when `CYBER_RANGE_API_TOKEN` is set.
   `/ws` accepts `?token=` or the `Authorization` header. `/health` stays
-  unauthenticated but exposes no secrets.
+  unauthenticated and returns liveness, trial identifiers, and boundary counts
+  only: no event details, fail-safe reasons, or detection metrics.
+- `GET /trials/detection` is token-protected and returns the per-trial
+  detection summary (confusion matrix, precision, recall, F1, false-positive
+  rate, latency, boundary counts). Study ground truth stays out of `/health`
+  and out of the WebSocket broadcast.
 - `trial_id` must be a UUID, participant IDs are bounded and character-checked,
   `step_s`/`stop_s`/cyber values are bounded, FMU paths must resolve under
   `models/`, and WebSocket frame size and retained state/client counts are

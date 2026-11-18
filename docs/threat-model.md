@@ -64,7 +64,10 @@ independent command/network/replay evidence.
 1. **Operator → server.** Untrusted network client. Mutating routes
    (`/trials/start`, `/trials/stop`, `/respond`) require a bearer token when
    `CYBER_RANGE_API_TOKEN` is set; `/ws` accepts `?token=` or an
-   `Authorization` header. `/health` is unauthenticated but exposes no secrets.
+   `Authorization` header. `/health` is unauthenticated but returns liveness
+   and boundary counts only. Detection metrics (confusion matrix and detection
+   latency) are study ground truth and are served only by the token-protected
+   `GET /trials/detection`.
 2. **Controller → plant.** Every command is validated by
    `CommandSecurityPolicy` before it reaches the plant. Signed commands are
    verified with HMAC-SHA256 and compared in constant time.
@@ -88,13 +91,13 @@ independent command/network/replay evidence.
 | T4 | Stale command | Delayed/reordered frame | Optional wall-clock `max_command_age_s` freshness | Stale audit rule |
 | T5 | Sensor spoofing / false data (T0856) | Modify temperature, speed, power | Plausibility, twin residual, frame-replay fingerprint, power-balance invariant | `cyber.diagnosis = cyber`, risk and reason |
 | T6 | Gradual manipulation | Slow drift below static thresholds | CUSUM accumulation plus persistence debounce | `accumulated residual drift`, rising `cyber.cusum` |
-| T7 | Telemetry replay (T0856) | Resend a valid frame | Bounded fingerprint history, exact-frame match | `replay_detected`, `attack_kind = replay` |
+| T7 | Telemetry replay (T0856) | Resend a valid frame | Fixed captured-frame injection, bounded fingerprint history, timestamp-regression/out-of-order match, steady-frame tolerance | `replay_detected`, `attack_kind = replay` |
 | T8 | Denial of service (T0814) | Flood states, clients, or huge frames | Bounded retained states, max WS clients, `ws_max_size` (1 MiB), duplicate-cycle rejection | Bounded memory; connection close `1013` |
 | T9 | Unauthenticated trial control | Call `/trials/start` or `/respond` remotely | Bearer token, constant-time compare | HTTP `401`, `WWW-Authenticate` |
 | T10 | Path traversal via FMU/trial ID | `fmu=../../...`, hostile `trial_id` | FMU must resolve under `models/`; trial IDs are UUIDs; filenames sanitized | HTTP `400/422`, `_safe_filename` |
 | T11 | BaSyx credential/endpoint redirect (T0832/T0886) | Redirect AAS writes to attacker host, plain HTTP downgrade | Host allowlist, HTTPS for remote, no URL credentials, redirects refused, TLS verify on | Constructor error; `RuntimeError` on redirect |
 | T12 | AAS property injection | Unknown or oversized properties | Schema allowlist, finite conversion, unknown-property `KeyError` | Rejected write |
-| T13 | Operator over-trust / answer leak | Cyber truth in broadcast | Ground truth only in `*_detection.json` and start response; `cyber` block carries detection output, not labels | Schema review and tests |
+| T13 | Operator over-trust / answer leak | Cyber truth in broadcast or unauthenticated health | Ground truth only in `*_detection.json`, the start response, and the token-protected `/trials/detection`; `/health` is liveness-only; `cyber` block carries detection output, not labels | Schema/endpoint review and tests |
 | T14 | Missing audit trail | Silent rejection | `SecurityAuditLog` JSONL sink, bounded memory, `denied`/`fail_safe` counters | `results/security/*.jsonl`, `/health` |
 | T15 | Response-header abuse | Sniffing, framing, caching | `nosniff`, `DENY` framing, `no-referrer`, CSP `default-src 'none'`, `no-store` on control/health routes | HTTP headers |
 
@@ -106,7 +109,12 @@ independent command/network/replay evidence.
 - **Twin:** measured speed vs commanded speed, sensor vs observer temperature,
   frame-model innovation.
 - **Physics:** observed electrical-minus-shaft loss vs the expected loss model.
-- **Replay:** exact telemetry fingerprint in a bounded recent history.
+- **Replay:** exact telemetry fingerprint in a bounded recent history. A
+  repeat counts immediately only if the timestamp regresses or the frame
+  reappears out of order; consecutive identical frames with advancing
+  timestamps are tolerated for two cycles, then treated as frozen/looped
+  telemetry. This avoids labelling a settling motor as an attack while still
+  catching the live replay scenario.
 - **CUSUM:** accumulated residual, so low-and-slow manipulation eventually
   crosses even when each sample stays under the instantaneous threshold.
 

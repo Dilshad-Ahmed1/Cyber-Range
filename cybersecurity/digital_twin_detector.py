@@ -50,7 +50,9 @@ class CyberPhysicalDetector:
     - sensor: measured winding temperature versus the observer estimate
     - frame: frame-model innovation
     - physics: observed versus expected loss (power balance)
-    - replay: byte-identical telemetry fingerprints
+    - replay: byte-identical telemetry fingerprints, with a guard against
+      steady-state output (a repeat only counts immediately when the frame
+      timestamp goes backwards or the frame reappears out of order)
     - CUSUM: accumulated drift, so slow manipulations eventually cross
 
     ``persistence_cycles`` debounces single-sample noise; ``warmup_cycles``
@@ -66,6 +68,7 @@ class CyberPhysicalDetector:
         cusum_drift: float = 0.20,
         cusum_threshold: float = 1.0,
         fingerprint_history: int = 8,
+        max_identical_frames: int = 2,
         speed_tolerance_pu: float = 0.10,
         temperature_tolerance_C: float = 10.0,
         frame_tolerance_C: float = 5.0,
@@ -80,9 +83,12 @@ class CyberPhysicalDetector:
         self.temperature_tolerance_C = max(1e-9, float(temperature_tolerance_C))
         self.frame_tolerance_C = max(1e-9, float(frame_tolerance_C))
         self.physics_tolerance_pu = max(1e-9, float(physics_tolerance_pu))
-        self._fingerprints: deque[tuple[float, ...]] = deque(
-            maxlen=max(1, int(fingerprint_history))
-        )
+        self.max_identical_frames = max(1, int(max_identical_frames))
+        self._fingerprints: deque[
+            tuple[float | None, tuple[float, ...]]
+        ] = deque(maxlen=max(1, int(fingerprint_history)))
+        self._last_fingerprint: tuple[float, ...] | None = None
+        self._identical_streak = 0
         self._cusum = 0.0
         self._alert_streak = 0
         self._warmup_remaining = self.warmup_cycles
@@ -90,6 +96,8 @@ class CyberPhysicalDetector:
     def reset(self) -> None:
         """Clear all history, for example when a trial restarts."""
         self._fingerprints.clear()
+        self._last_fingerprint = None
+        self._identical_streak = 0
         self._cusum = 0.0
         self._alert_streak = 0
         self._warmup_remaining = self.warmup_cycles
@@ -146,9 +154,7 @@ class CyberPhysicalDetector:
         physics_score, physics_residual_pu = self._physics_score(measurement)
 
         fingerprint = self._fingerprint(measurement)
-        replay_detected = bool(fingerprint) and fingerprint in self._fingerprints
-        if fingerprint:
-            self._fingerprints.append(fingerprint)
+        replay_detected = self._detect_replay(measurement, fingerprint)
         replay_score = 1.0 if replay_detected else 0.0
 
         twin_score = max(speed_score, sensor_score, frame_score, physics_score)
@@ -228,6 +234,50 @@ class CyberPhysicalDetector:
             attack_kind=attack_kind,
             persistent_alert=persistent_alert,
         )
+
+    def _detect_replay(
+        self,
+        measurement: dict[str, float],
+        fingerprint: tuple[float, ...],
+    ) -> bool:
+        """Flag replayed frames without treating steady output as an attack.
+
+        A frame is an immediate replay when it matches history but its
+        timestamp does not move forward, or when it reappears after a
+        different frame (an out-of-order jump). Consecutive identical frames
+        with advancing timestamps are allowed for ``max_identical_frames``
+        cycles; beyond that the channel is treated as frozen or looped.
+        """
+        if not fingerprint:
+            return False
+        raw_timestamp = measurement.get("timestamp_s")
+        try:
+            timestamp = None if raw_timestamp is None else float(raw_timestamp)
+        except (TypeError, ValueError):
+            timestamp = None
+
+        consecutive = fingerprint == self._last_fingerprint
+        self._identical_streak = self._identical_streak + 1 if consecutive else 1
+        replay = False
+        matches = [
+            past_timestamp
+            for past_timestamp, past_fingerprint in self._fingerprints
+            if past_fingerprint == fingerprint
+        ]
+        if matches:
+            past_timestamp = matches[-1]
+            timestamp_regressed = (
+                timestamp is not None
+                and past_timestamp is not None
+                and timestamp <= past_timestamp + 1e-9
+            )
+            replay = timestamp_regressed or not consecutive
+        if not replay and self._identical_streak > self.max_identical_frames:
+            replay = True
+
+        self._fingerprints.append((timestamp, fingerprint))
+        self._last_fingerprint = fingerprint
+        return replay
 
     def _physics_score(
         self, measurement: dict[str, float]

@@ -215,10 +215,12 @@ Start the Streamlit client in another terminal:
 \.venv\Scripts\python.exe -m streamlit run ui\app.py
 ```
 
-The server exposes `/health`, `/trials/start`, `/trials/stop`, `/respond`, and
-the WebSocket `/ws`. `/health` reports whether a trial is active;
-`/trials/stop` cancels it and releases the single live-session slot. Its state
-payload contract is `schema/twin_state_v1.json`. Batch and live paths use the
+The server exposes `/health`, `/trials/start`, `/trials/stop`, `/respond`,
+`/trials/detection`, and the WebSocket `/ws`. `/health` reports whether a trial
+is active and nothing about study ground truth; `/trials/detection` returns the
+token-protected detection summary for researchers. `/trials/stop` cancels the
+active trial and releases the single live-session slot. Its state payload
+contract is `schema/twin_state_v1.json`. Batch and live paths use the
 same `server/twin_pipeline.py`; client code must display the shared state
 rather than reimplement estimation, diagnosis, prediction, or control.
 
@@ -250,8 +252,11 @@ when configured. See [`docs/architecture.md`](docs/architecture.md) and the
   `results/security/*.jsonl` sink.
 - `cybersecurity/digital_twin_detector.py` — network, speed, thermal, frame,
   power-balance, replay, and CUSUM signals with persistence/warmup debounce and
-  `cyber` / `physical` / `suspect` / `none` diagnosis. Every live cycle carries a
-  `cyber` block (alert, risk, diagnosis, attack kind, residuals).
+  `cyber` / `physical` / `suspect` / `none` diagnosis. Replay handling requires
+  a timestamp regression or out-of-order frame for an immediate match and
+  tolerates two steady identical frames before declaring frozen/looped
+  telemetry. Every live cycle carries a `cyber` block (alert, risk, diagnosis,
+  attack kind, residuals).
 - `cybersecurity/cyber_attacks.py` — live telemetry/command injection
   (`unauthorized_command`, `command_tampering`, `sensor_spoofing`,
   `false_data_injection`, `gradual_manipulation`, `replay`) used by the live
@@ -259,13 +264,14 @@ when configured. See [`docs/architecture.md`](docs/architecture.md) and the
   `results/security/<trial>_detection.json`, never to the broadcast state.
 - `cybersecurity/metrics.py` — precision, recall, F1, false-positive rate, and
   detection latency per trial.
-- `server/live_server.py` — every rejection is audited, surfaced in the state
-  payload (`security` block), `/health`, and the UI; a rejection engages a
-  fail-safe stop instead of leaving the drive on the last setpoint. Mutating
-  endpoints require `Authorization: Bearer $CYBER_RANGE_API_TOKEN` when that
-  variable is set; the WebSocket accepts `?token=` or the same header. FMU
-  paths must resolve under `models/`, `trial_id` must be a UUID, and request
-  bounds are validated.
+- `server/live_server.py` — every rejection is audited and surfaced in the
+  state payload (`security` block) and the UI; a rejection engages a fail-safe
+  stop instead of leaving the drive on the last setpoint. `/health` is
+  liveness-only; detection metrics are served by the token-protected
+  `/trials/detection`. Mutating endpoints require
+  `Authorization: Bearer $CYBER_RANGE_API_TOKEN` when that variable is set; the
+  WebSocket accepts `?token=` or the same header. FMU paths must resolve under
+  `models/`, `trial_id` must be a UUID, and request bounds are validated.
 - `integration/basyx_bridge.py` — host allowlist, HTTPS for non-loopback
   endpoints, optional `CYBER_RANGE_BASYX_TOKEN`, TLS verification, and redirect
   refusal.
