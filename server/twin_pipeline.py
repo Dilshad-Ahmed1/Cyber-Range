@@ -78,9 +78,7 @@ class PipelineResult:
     command: ControlCommand
     controller_name: str
     controller_operating_mode: str
-    trial_action: str
     severity_band: str
-    correct_action: str
     controller_predicted_temperature_C: float
     controller_safety_margin_C: float
     controller_derating_fraction: float
@@ -88,24 +86,6 @@ class PipelineResult:
     cooling_effectiveness_estimate: float
     cyber: CyberPhysicalEvidence
     timings: PipelineTimings
-
-
-def trial_action_for_mode(mode: str) -> str:
-    """Map controller modes to the study response oracle."""
-    if mode == "EMERGENCY":
-        # Shutdown is the study's interpretation of EMERGENCY; the automatic
-        # controller still only derates to its minimum load command.
-        return "shutdown"
-    if mode in {
-        "EMERGENCY_DERATING",
-        "ADAPTIVE_DERATING",
-        "ADAPTIVE_DERATE",
-        "THERMAL_PREVENTION",
-        "FAULT_AWARE",
-        "PROTECTIVE",
-    }:
-        return "derate"
-    return "continue"
 
 
 def pipeline_config_from_yaml(config: dict[str, Any]) -> PipelineConfig:
@@ -427,7 +407,6 @@ class TwinPipeline:
             band = "medium"
         else:
             band = "low"
-        action = trial_action_for_mode(mode)
         return PipelineResult(
             measurement=measurement,
             twin_measurement=twin_values,
@@ -438,9 +417,7 @@ class TwinPipeline:
             command=command,
             controller_name=self.controller_name,
             controller_operating_mode=mode,
-            trial_action=action,
             severity_band=band,
-            correct_action=action,
             controller_predicted_temperature_C=predicted_temperature,
             controller_safety_margin_C=safety_margin,
             controller_derating_fraction=derating,

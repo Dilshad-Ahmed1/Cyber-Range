@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import argparse
 import shutil
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from fmpy import extract, read_model_description
 from fmpy.fmi2 import FMU2Slave
 
@@ -110,7 +108,8 @@ class FMURuntime:
         by_name = {v.name: v for v in self.md.modelVariables}
         if "InductionMotorDigitalTwin18kW" not in str(self.md.modelName):
             raise RuntimeError(
-                "CGVR uses only the MSL 18.5 kW induction-motor FMU; "
+                "The cybersecurity simulation requires the MSL 18.5 kW "
+                "induction-motor FMU; "
                 f"received {self.md.modelName!r}."
             )
         missing = [n for n in INPUTS + OUTPUTS if n not in by_name]
@@ -331,87 +330,3 @@ class FMURuntime:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
-
-
-def run(
-    fmu_path: Path,
-    stop_time: float,
-    step: float,
-    fault_time: float,
-    out_csv: Path,
-    scenario: str = "cooling",
-) -> None:
-    """Run an induction FMU smoke test through the shared fault injector."""
-    from faults.physical import SCENARIO_DEFAULTS, injector_from_scenario
-
-    if scenario != "healthy" and scenario not in SCENARIO_DEFAULTS:
-        raise ValueError(f"Unsupported induction scenario: {scenario}")
-    injector = (
-        None
-        if scenario == "healthy"
-        else injector_from_scenario(
-            scenario,
-            start_tick=max(0, int(round(fault_time / step))),
-            step_s=step,
-        )
-    )
-    base_inputs: dict[str, Any] = {
-        "u_load_torque_pu": 1.0,
-        "u_speed_pu": 1.0,
-        "u_cooling_flow_pu": 1.0,
-        **_OPTIONAL_INPUT_DEFAULTS,
-    }
-    with FMURuntime(fmu_path, stop_time=stop_time) as runtime:
-        runtime.initialize(base_inputs)
-        rows: list[dict[str, Any]] = []
-        tick = 0
-        while runtime.current_time < stop_time - 1e-12:
-            inputs = dict(base_inputs)
-            fault_on = injector is not None and tick >= injector.start_tick
-            if injector is not None:
-                inputs = injector.apply(tick, inputs)
-            actual_step = min(step, stop_time - runtime.current_time)
-            values, solver_time = runtime.step(actual_step, inputs)
-            row = {
-                "tick": tick,
-                "time_s": runtime.current_time,
-                "fault_active": fault_on,
-                "fault_type": scenario,
-                "solver_step_time_s": solver_time,
-            }
-            row.update(values)
-            rows.append(row)
-            tick += 1
-
-        df = pd.DataFrame(rows)
-        out_csv = Path(out_csv).resolve()
-        out_csv.parent.mkdir(parents=True, exist_ok=True)
-        df.to_csv(out_csv, index=False)
-        print(df.head())
-        print("Saved:", out_csv)
-        print("Max winding temperature:", df["T_winding_C"].max())
-        print("Max sensor temperature:", df["T_sensor_C"].max())
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Run a stepped smoke test against a Motor FMU.")
-    parser.add_argument("--fmu", required=True, type=Path)
-    parser.add_argument("--stop", type=float, default=180.0)
-    parser.add_argument("--step", type=float, default=0.5)
-    parser.add_argument("--fault-time", type=float, default=60.0)
-    parser.add_argument("--scenario", default="cooling")
-    parser.add_argument("--output", type=Path, default=Path("results/smoke_test.csv"))
-    args = parser.parse_args()
-    run(
-        args.fmu.resolve(),
-        args.stop,
-        args.step,
-        args.fault_time,
-        args.output.resolve(),
-        args.scenario,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

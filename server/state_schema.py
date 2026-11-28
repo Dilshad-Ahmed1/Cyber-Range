@@ -83,11 +83,5 @@ def build_state(
             "safety_margin_C": result.controller_safety_margin_C,
             "derating_fraction": result.controller_derating_fraction,
         },
-        "trial": {
-            "action_label": result.trial_action,
-            "correct_action": result.correct_action,
-            "experimental_shutdown_reinterpretation": (
-                result.controller_operating_mode == "EMERGENCY"
-            ),
-        },
+        "trial": {},
     }

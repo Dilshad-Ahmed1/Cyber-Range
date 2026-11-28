@@ -8,11 +8,12 @@ import pytest
 from control.adaptive_controller import FaultAwareAdaptiveController
 from control.baseline_controller import BaselineThresholdController
 from control.constrained_adaptive_controller import ConstrainedAdaptiveController
-from experiments.experiment_runner import (
-    _adapt_measurement,
-    _digital_twin_measurement,
-)
 from simulation.fmu_runtime import FMURuntime
+from server.twin_pipeline import (
+    PipelineConfig,
+    adapt_induction_measurement,
+    digital_twin_measurement,
+)
 from twin.fault_detector import FaultDetector
 from twin.fault_severity import estimate_fault_severity
 from twin.predictor import ThermalForecast, ThermalPredictor
@@ -31,7 +32,7 @@ def _assert_finite(values: dict[str, float]) -> None:
 
 
 def test_induction_loss_estimates_do_not_expose_hidden_fmu_losses() -> None:
-    measurement = _adapt_measurement(
+    measurement = adapt_induction_measurement(
         {
             "T_winding_C": 90.0,
             "T_winding_K": 363.15,
@@ -48,18 +49,9 @@ def test_induction_loss_estimates_do_not_expose_hidden_fmu_losses() -> None:
             "speed_rpm": 1450.0,
             "torque_load_Nm": 50.0,
         },
-        "induction",
-        rated_current_A=32.85,
-        rated_voltage_V=400.0,
-        rated_frequency_Hz=50.0,
-        rated_speed_rpm=1462.5,
-        rated_torque_Nm=120.79,
-        rated_output_W=18500.0,
-        rated_efficiency=0.9049,
-        ambient_C=20.0,
-        winding_loss_fraction=0.644,
+        PipelineConfig(),
     )
-    twin_inputs = _digital_twin_measurement(measurement, "induction")
+    twin_inputs = digital_twin_measurement(measurement)
 
     assert measurement["truth_P_motor_losses_W"] == 150.0
     assert twin_inputs["P_loss_total_W"] == pytest.approx(200.0)

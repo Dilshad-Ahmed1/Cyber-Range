@@ -24,6 +24,8 @@ class CyberAttackProfile:
     start_time_s: float
     magnitude: float = 0.0
     duration_s: float = 60.0
+    command_magnitude: float | None = None
+    measurement_magnitude: float | None = None
 
     def active(self, time_s: float) -> bool:
         return self.start_time_s <= time_s < self.start_time_s + self.duration_s
@@ -42,11 +44,18 @@ def attack_command(
     """Apply command-path attacks; the transport policy must still validate it."""
     if not profile.active(time_s):
         return command
+    magnitude = (
+        profile.command_magnitude
+        if profile.command_magnitude is not None
+        else profile.magnitude
+    )
 
     if profile.kind is CyberAttackKind.UNAUTHORIZED_COMMAND:
         return replace(
             command,
-            requested_speed_pu=min(1.0, max(0.0, command.requested_speed_pu + profile.magnitude)),
+            requested_speed_pu=min(
+                1.1, max(0.0, command.requested_speed_pu + magnitude)
+            ),
             source="attacker",
             command_id=f"unauthorized-{command.command_id or time_s}",
         )
@@ -54,7 +63,9 @@ def attack_command(
     if profile.kind is CyberAttackKind.COMMAND_TAMPERING:
         return replace(
             command,
-            load_torque_pu=min(1.0, max(0.0, command.load_torque_pu + profile.magnitude)),
+            load_torque_pu=min(
+                1.5, max(0.0, command.load_torque_pu + magnitude)
+            ),
             command_id=f"tampered-{command.command_id or time_s}",
             metadata={**command.metadata, "cyber_attack": profile.kind.value},
         )
@@ -63,7 +74,7 @@ def attack_command(
         CyberAttackKind.FALSE_DATA_INJECTION,
         CyberAttackKind.GRADUAL_MANIPULATION,
     }:
-        factor = profile.magnitude * (
+        factor = magnitude * (
             profile.progress(time_s)
             if profile.kind is CyberAttackKind.GRADUAL_MANIPULATION
             else 1.0
@@ -89,14 +100,19 @@ def attack_measurement(
     if profile.kind is CyberAttackKind.REPLAY and replay_measurement is not None:
         return dict(replay_measurement)
 
+    magnitude = (
+        profile.measurement_magnitude
+        if profile.measurement_magnitude is not None
+        else profile.magnitude
+    )
     result: dict[str, Any] = dict(measurement)
     if profile.kind is CyberAttackKind.SENSOR_SPOOFING:
-        result["T_sensor_C"] = float(result["T_sensor_C"]) + profile.magnitude
+        result["T_sensor_C"] = float(result["T_sensor_C"]) + magnitude
     elif profile.kind in {
         CyberAttackKind.FALSE_DATA_INJECTION,
         CyberAttackKind.GRADUAL_MANIPULATION,
     }:
-        factor = profile.magnitude * (
+        factor = magnitude * (
             profile.progress(time_s)
             if profile.kind is CyberAttackKind.GRADUAL_MANIPULATION
             else 1.0

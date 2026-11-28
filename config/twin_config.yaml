@@ -1,5 +1,5 @@
 project:
-  name: "CGVR Induction Motor Digital Twin"
+  name: "Cyber-Resilient Industrial Motor Control Digital Twin"
   motor_profile: induction
   model_class: "MotorDigitalTwin.InductionMotorDigitalTwin18kW"
   reference_source: "Modelica Standard Library 4.1.0 IMC_withLosses"
@@ -48,66 +48,41 @@ simulation:
   default_cooling_flow_pu: 1.0
   max_fmu_communication_step_s: 0.1
 
-vr_trial_scenarios:
+physical_faults:
   quiet_window_s: [30.0, 60.0]
   profile_duration_s: 600.0
   random_seed: 20260930
-  severity_bands:
-    medium_fault_severity: 0.50
-    high_controller_mode: EMERGENCY
-    critical_temperature_C: 120.0
   scenarios:
     bearing_wear_proxy:
       friction_factor: 2.0
-      profile: ramp
-      limitation: "Friction-only proxy; the rotational-only plant has no radial vibration model."
     sensor_bias:
       sensor_bias_C: 10.0
-      profile: ramp
     sensor_drift:
       sensor_bias_C: 10.0
-      profile: ramp
-      negative_control: true
-    sensor_freeze:
-      profile: step
+    sensor_freeze: {}
     cooling:
       cooling_efficiency: 0.40
-      profile: accelerating
     cooling_failure:
       cooling_efficiency: 0.05
-      profile: accelerating
     rth_degradation:
       rth_degradation: 2.0
-      profile: ramp
     overload:
       load_overload_pu: 0.20
-      profile: ramp
     sudden_overload:
       load_increase_pu: 0.50
-      profile: step_command
     mechanical_friction:
       friction_factor: 2.0
-      profile: ramp
     voltage_imbalance:
       voltage_unbalance_pu: 0.03
-      profile: ramp
     supply_degradation:
       supply_degradation_pu: 0.10
-      profile: ramp
     frequency_deviation:
       frequency_deviation_pu: 0.02
-      profile: ramp
     combined_supported:
       sensor_bias_C: 8.0
       cooling_efficiency: 0.60
       load_overload_pu: 0.10
       supply_degradation_pu: 0.05
-      profile: combined
-
-basyx:
-  environment_url: "http://localhost:8081"
-  snapshot_period_s: 10.0
-  persistence: in_memory
 
 security:
   # The signing key is never stored in this file. Set
@@ -121,21 +96,30 @@ security:
   max_websocket_clients: 32
 
 cyber_attacks:
-  # Telemetry/command attack scenarios available to the live trial server.
-  # Magnitudes are in the target signal's units (degC, rpm, per-unit load).
+  # Simulation-only attack profiles. Magnitudes are split by signal units.
   default_duration_s: 300.0
   quiet_window_s: [60.0, 120.0]
   scenarios:
     unauthorized_command:
       magnitude: 0.30
+      command_magnitude: 0.30
+      measurement_magnitude: 0.30
     command_tampering:
       magnitude: 0.30
+      command_magnitude: 0.30
+      measurement_magnitude: 0.30
     sensor_spoofing:
       magnitude: 12.0
+      command_magnitude: 12.0
+      measurement_magnitude: 12.0
     false_data_injection:
       magnitude: 250.0
+      command_magnitude: 0.25
+      measurement_magnitude: 250.0
     gradual_manipulation:
-      magnitude: 0.25
+      magnitude: 250.0
+      command_magnitude: 0.25
+      measurement_magnitude: 250.0
       duration_s: 300.0
     replay:
       duration_s: 120.0

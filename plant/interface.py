@@ -7,7 +7,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class PlantState:
-    """Observable plant state shared by simulation and future hardware."""
+    """Observable state returned by the simulation plant."""
 
     timestamp_s: float
     speed_rpm: float
@@ -95,7 +95,7 @@ class ControlCommand:
 
 
 class PlantInterface(ABC):
-    """Lifecycle and I/O contract implemented by simulation and hardware."""
+    """Lifecycle and I/O contract for simulation plant implementations."""
 
     @abstractmethod
     def start(self) -> PlantState:

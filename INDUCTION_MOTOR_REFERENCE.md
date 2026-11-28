@@ -81,10 +81,11 @@ negative-sequence phase-voltage proxy based on one phase's amplitude and
 filtered phase RMS values, not a detailed winding-fault model.
 
 Physical fault values are injected into the simulated plant and separately
-recorded for offline evaluation. They are not included in `PlantState`, the
-twin estimator/controller input, or the AAS snapshot. The plant's observable
-temperature is the sensor channel; true winding temperature and true thermal
-margin are available only through simulation evaluation output.
+recorded for cybersecurity negative-control and consequence evaluation. They
+are not included in `PlantState` or the twin estimator/controller input. The
+plant's observable temperature is the sensor channel; true winding temperature
+and true thermal margin are available only through simulation evaluation
+output.
 
 ## Nominal FMU Validation
 

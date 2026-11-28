@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cgvr.local/schema/twin_state_v1.json",
-  "title": "CGVR Twin State v1",
+  "$id": "https://motor-cybersecurity.local/schema/twin_state_v1.json",
+  "title": "Motor Cybersecurity Twin State v1",
   "type": "object",
   "required": ["schema_version", "tick", "monotonic_tick_timestamp_ns", "simulation_time_s", "measurements", "estimated_thermal", "faults", "severity", "prediction", "controller", "trial"],
   "properties": {
@@ -43,6 +43,6 @@
     "severity": {"type": "object", "required": ["overall", "band"]},
     "prediction": {"type": "object", "required": ["winding_30s_C", "winding_60s_C"]},
     "controller": {"type": "object", "required": ["operating_mode", "load_command_pu", "cooling_command_pu"]},
-    "trial": {"type": "object", "required": ["action_label", "correct_action"]}
+    "trial": {"type": "object"}
   }
 }

@@ -8,12 +8,11 @@ import logging
 import math
 import os
 import random
-import re
 import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 from fastapi import (
@@ -49,7 +48,6 @@ from server.auth import (
     websocket_token_allowed,
 )
 from server.state_schema import build_state
-from server.trial_logger import TrialLogger
 from server.twin_pipeline import TwinPipeline, pipeline_config_from_yaml
 from faults.physical import SCENARIO_DEFAULTS, injector_from_scenario
 
@@ -62,7 +60,6 @@ MIN_STOP_S = 1.0
 MAX_STOP_S = 7200.0
 MAX_TRIAL_TICKS = 100_000
 MAX_CYBER_MAGNITUDE = 10_000.0
-PARTICIPANT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 
 
 def resolve_fmu_path(raw: str | Path) -> Path:
@@ -130,10 +127,8 @@ def build_security_context(
 
 
 class StartTrialRequest(BaseModel):
-    participant_id: str = "anonymous"
-    condition: Literal["vr", "dashboard"] = "vr"
     trial_id: str | None = None
-    scenario: str = "sensor_drift"
+    scenario: str = "healthy"
     controller: str = "constrained"
     fmu: str = "models/InductionMotorDigitalTwin18kW.fmu"
     step_s: float = 0.5
@@ -142,16 +137,6 @@ class StartTrialRequest(BaseModel):
     cyber_start_s: float | None = None
     cyber_duration_s: float | None = None
     cyber_magnitude: float | None = None
-
-    @field_validator("participant_id")
-    @classmethod
-    def _check_participant(cls, value: str) -> str:
-        if not PARTICIPANT_ID_PATTERN.fullmatch(value):
-            raise ValueError(
-                "participant_id must be 1-64 characters of "
-                "letters, digits, '.', '_', '@' or '-'"
-            )
-        return value
 
     @field_validator("trial_id")
     @classmethod
@@ -190,15 +175,6 @@ class StartTrialRequest(BaseModel):
     def _check_fmu(cls, value: str) -> str:
         return str(resolve_fmu_path(value))
 
-
-class ResponseRequest(BaseModel):
-    participant_id: str
-    condition: Literal["dashboard", "vr"]
-    trial_id: str
-    action: str
-    client_timestamp: float
-
-
 class LiveSession:
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
@@ -215,11 +191,8 @@ class LiveSession:
         self.step_s = 0.5
         self.stop_s = 1800.0
         self.scenario = "healthy"
-        self.participant_id = "anonymous"
-        self.condition = "vr"
         self.trial_id = ""
         self.fault_onset_tick = -1
-        self.logger = TrialLogger()
         self.started_at = 0.0
         self.security_stop: dict[str, Any] | None = None
         self.audit = SecurityAuditLog()
@@ -241,18 +214,8 @@ class LiveSession:
             raise RuntimeError("a live trial is already running")
         if request.scenario != "healthy" and request.scenario not in SCENARIO_DEFAULTS:
             raise ValueError(f"unsupported induction scenario: {request.scenario}")
-        if request.controller != "constrained":
-            raise ValueError(
-                "live human-subject trials require the constrained controller "
-                "because the trial oracle is tied to its EMERGENCY state."
-            )
         if request.step_s <= 0.0 or request.stop_s <= 0.0:
             raise ValueError("step_s and stop_s must be positive")
-        if not PARTICIPANT_ID_PATTERN.fullmatch(request.participant_id):
-            raise ValueError(
-                "participant_id must be 1-64 characters of "
-                "letters, digits, '.', '_', '@' or '-'"
-            )
         if not MIN_STEP_S <= request.step_s <= MAX_STEP_S:
             raise ValueError(
                 f"step_s must be between {MIN_STEP_S} and {MAX_STEP_S}"
@@ -269,12 +232,10 @@ class LiveSession:
         fmu_path = resolve_fmu_path(request.fmu)
 
         config = yaml.safe_load(Path("config/twin_config.yaml").read_text(encoding="utf-8")) or {}
-        trial_config = config.get("vr_trial_scenarios", {})
+        trial_config = config.get("physical_faults", {})
         self.step_s = request.step_s
         self.stop_s = request.stop_s
         self.scenario = request.scenario
-        self.participant_id = request.participant_id
-        self.condition = request.condition
         self.trial_id = trial_id
         self.tick = 0
         self.states.clear()
@@ -356,6 +317,18 @@ class LiveSession:
                 start_time_s=cyber_start_s,
                 magnitude=self.cyber_magnitude,
                 duration_s=cyber_duration_s,
+                command_magnitude=float(
+                    request.cyber_magnitude
+                    if request.cyber_magnitude is not None
+                    else cyber_defaults.get("command_magnitude", cyber_magnitude)
+                ),
+                measurement_magnitude=float(
+                    request.cyber_magnitude
+                    if request.cyber_magnitude is not None
+                    else cyber_defaults.get(
+                        "measurement_magnitude", cyber_magnitude
+                    )
+                ),
             )
         security_config = config.get("security", {}) or {}
         self.max_retained_states = max(100, int(security_config.get("max_retained_states", 20000)))
@@ -645,39 +618,7 @@ class LiveSession:
         for client in stale:
             self.clients.discard(client)
 
-    def respond(self, request: ResponseRequest) -> dict[str, Any]:
-        if request.trial_id != self.trial_id:
-            raise ValueError("unknown trial_id")
-        if request.participant_id != self.participant_id or request.condition != self.condition:
-            raise ValueError("response participant or condition does not match the active trial")
-        if not self.states:
-            raise ValueError("the trial has not produced a state")
-        state = self.latest_state or self.states[max(self.states)]
-        response_tick = int(state["tick"])
-        medium_ticks = [tick for tick, value in self.states.items() if value["severity"]["band"] in {"medium", "high"}]
-        detection_tick = min(medium_ticks) if medium_ticks else None
-        result = self.logger.record_response(
-            participant_id=request.participant_id,
-            condition=request.condition,
-            trial_id=request.trial_id,
-            scenario=self.scenario,
-            fault_onset_tick=self.fault_onset_tick,
-            detection_tick=detection_tick,
-            response_tick=response_tick,
-            step_s=self.step_s,
-            client_timestamp=request.client_timestamp,
-            participant_action=request.action,
-            correct_action=state["trial"]["correct_action"],
-            controller_operating_mode=state["controller"]["operating_mode"],
-            trial_action_label=state["trial"]["action_label"],
-            severity_at_response=state["severity"]["overall"],
-            severity_band_at_response=state["severity"]["band"],
-        )
-        self.logger.save(f"{_safe_filename(self.trial_id)}_responses")
-        return result
-
-
-app = FastAPI(title="CGVR Live Twin Server", version="1.0.0")
+app = FastAPI(title="Motor Cybersecurity Simulation Server", version="1.0.0")
 session = LiveSession()
 
 
@@ -704,7 +645,6 @@ async def security_headers(request: Request, call_next):
         "/trials/start",
         "/trials/stop",
         "/trials/detection",
-        "/respond",
     }:
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -780,14 +720,6 @@ async def stop_trial() -> dict[str, Any]:
     return await session.stop()
 
 
-@app.post("/respond", dependencies=[Depends(require_api_token)])
-async def respond(request: ResponseRequest) -> dict[str, Any]:
-    try:
-        return session.respond(request)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     if not websocket_token_allowed(websocket):
@@ -812,7 +744,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 def main() -> None:
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="Run the CGVR live twin server.")
+    parser = argparse.ArgumentParser(
+        description="Run the simulation-only motor cybersecurity server."
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--ws-max-size", type=int, default=1_048_576)
