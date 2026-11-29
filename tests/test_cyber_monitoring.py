@@ -80,26 +80,214 @@ def test_physics_invariant_detects_value_manipulation_in_range():
     assert evidence.attack_kind == "power_balance_manipulation"
 
 
+def test_safe_state_residuals_do_not_accumulate_as_cyber_drift():
+    detector = _detector()
+    estimate = _estimate()
+    measurement = _measurement(
+        speed_rpm=1462.5 * 0.5,
+        expected_loss_estimate_W=1500.0,
+        observed_power_loss_W=6000.0,
+    )
+    controller = ControlCommand(requested_speed_pu=1.0)
+    safe = ControlCommand(
+        requested_speed_pu=0.5,
+        source="safety_controller",
+        metadata={"decision": "safe_state"},
+    )
+
+    for index in range(8):
+        evidence = detector.evaluate(
+            measurement={**measurement, "timestamp_s": 0.5 * index},
+            estimate=estimate,
+            command=safe,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence.physics_score < 0.5
+    assert evidence.cusum_score == 0.0
+    assert evidence.diagnosis != "cyber"
+    assert controller.source == "controller"
+
+
 def test_replayed_telemetry_is_detected_by_fingerprint():
     detector = _detector()
     estimate = _estimate()
     command = ControlCommand(requested_speed_pu=1.0)
     measurement = _measurement()
 
+    detector.evaluate(
+        measurement={**measurement, "timestamp_s": 0.0},
+        estimate=estimate,
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+    detector.evaluate(
+        measurement={**_measurement(speed_rpm=1400.0), "timestamp_s": 0.5},
+        estimate=estimate,
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+    # The captured frame is resent with its original timestamp.
+    evidence = detector.evaluate(
+        measurement={**measurement, "timestamp_s": 0.0},
+        estimate=estimate,
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+
+    assert evidence.replay_detected is True
+    assert "replayed telemetry frame" in evidence.reason
+    assert evidence.diagnosis == "cyber"
+    assert evidence.attack_kind == "replay"
+
+
+def test_replay_does_not_leave_a_post_attack_cusum_tail():
+    detector = _detector(persistence_cycles=2)
+    command = ControlCommand(requested_speed_pu=1.0)
+    replayed = {**_measurement(), "timestamp_s": 0.0}
     evidence = None
-    for index in range(3):
+    for index in range(6):
+        if index < 3:
+            payload = replayed
+        else:
+            payload = {
+                **_measurement(T_sensor_C=95.0 + 0.1 * index),
+                "timestamp_s": 0.5 * index,
+            }
         evidence = detector.evaluate(
-            measurement={**measurement, "timestamp_s": 0.5 * index},
-            estimate=estimate,
+            measurement=payload,
+            estimate=_estimate(winding_C=95.0 + 0.1 * index),
             command=command,
             rated_speed_rpm=1462.5,
         )
 
     assert evidence is not None
-    assert evidence.replay_detected is True
-    assert "replayed telemetry frame" in evidence.reason
+    assert evidence.cusum_score == pytest.approx(0.0)
+    assert evidence.alert is False
+    assert evidence.diagnosis != "cyber"
+
+
+def test_physical_evidence_prevents_cusum_from_becoming_a_cyber_label():
+    detector = _detector(persistence_cycles=2)
+    command = ControlCommand(requested_speed_pu=1.0)
+    evidence = None
+    for index in range(40):
+        evidence = detector.evaluate(
+            measurement={
+                **_measurement(T_sensor_C=90.0 + 0.3 * index),
+                "timestamp_s": 0.5 * index,
+            },
+            estimate=_estimate(winding_C=90.0),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.cusum_score > 0.0
+    assert evidence.diagnosis == "physical"
+
+
+def test_sustained_speed_ramp_with_stable_current_is_cyber():
+    detector = _detector()
+    command = ControlCommand(requested_speed_pu=1.0)
+    evidence = None
+    for index in range(20):
+        evidence = detector.evaluate(
+            measurement={
+                **_measurement(speed_rpm=1462.5 + 2.0 * index),
+                "timestamp_s": 0.5 * index,
+            },
+            estimate=_estimate(),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.ramp_score == pytest.approx(1.0)
+    assert evidence.attack_kind == "sustained_speed_ramp"
     assert evidence.diagnosis == "cyber"
-    assert evidence.attack_kind == "replay"
+
+
+def test_speed_ramp_with_changing_load_current_stays_physical():
+    detector = _detector()
+    command = ControlCommand(requested_speed_pu=1.0)
+    evidence = None
+    for index in range(20):
+        evidence = detector.evaluate(
+            measurement={
+                **_measurement(
+                    speed_rpm=1462.5 + 2.0 * index,
+                    current_pu=1.0 + 0.01 * index,
+                ),
+                "timestamp_s": 0.5 * index,
+            },
+            estimate=_estimate(),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.ramp_score == pytest.approx(0.0)
+    assert evidence.attack_kind != "sustained_speed_ramp"
+    assert evidence.diagnosis != "cyber"
+
+
+def test_steady_output_with_advancing_timestamps_is_not_replay():
+    detector = _detector(max_identical_frames=2)
+    command = ControlCommand(requested_speed_pu=1.0)
+    evidence = None
+    for index in range(8):
+        evidence = detector.evaluate(
+            measurement={**_measurement(), "timestamp_s": 0.5 * index},
+            estimate=_estimate(),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert evidence is not None
+    assert evidence.replay_detected is False
+    assert evidence.frozen_telemetry is True
+    assert evidence.diagnosis != "cyber"
+
+
+def test_implausible_sensor_step_is_cyber_but_slow_bias_is_physical():
+    command = ControlCommand(requested_speed_pu=1.0)
+    step_detector = _detector()
+    for index in range(4):
+        last = step_detector.evaluate(
+            measurement={**_measurement(), "timestamp_s": 0.5 * index},
+            estimate=_estimate(),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+    stepped = step_detector.evaluate(
+        measurement={**_measurement(T_sensor_C=102.0), "timestamp_s": 2.0},
+        estimate=_estimate(),
+        command=command,
+        rated_speed_rpm=1462.5,
+    )
+
+    assert last.diagnosis == "none"
+    assert stepped.sensor_jump_score == pytest.approx(1.0)
+    assert stepped.diagnosis == "cyber"
+    assert stepped.attack_kind == "sensor_step_injection"
+
+    bias_detector = _detector()
+    biased = None
+    for index in range(201):
+        biased = bias_detector.evaluate(
+            measurement={
+                **_measurement(T_sensor_C=90.0 + 0.05 * index),
+                "timestamp_s": 0.5 * index,
+            },
+            estimate=_estimate(winding_C=90.0),
+            command=command,
+            rated_speed_rpm=1462.5,
+        )
+
+    assert biased is not None
+    assert biased.sensor_jump_score < 0.1
+    assert biased.diagnosis == "physical"
 
 
 def test_steady_output_is_not_flagged_as_replay_before_tolerance():
@@ -273,6 +461,41 @@ def test_detection_metrics_report_confusion_latency_and_f1():
     assert summary["precision"] == pytest.approx(2 / 3, abs=1e-6)
     assert summary["recall"] == pytest.approx(2 / 3, abs=1e-6)
     assert summary["f1"] == pytest.approx(2 / 3, abs=1e-6)
+
+
+def test_detection_metrics_score_ranking_and_episode_latency():
+    samples = [
+        DetectionSample(tick=0, label=False, alert=False, risk=0.1),
+        DetectionSample(tick=1, label=False, alert=False, risk=0.2),
+        DetectionSample(tick=2, label=True, alert=False, risk=0.9),
+        DetectionSample(tick=3, label=True, alert=True, risk=1.0),
+        DetectionSample(tick=4, label=False, alert=True, risk=0.8),
+        DetectionSample(tick=5, label=False, alert=True, risk=0.7),
+    ]
+
+    summary = summarize_detection(samples, step_s=0.5)
+
+    assert summary["roc_auc"] == pytest.approx(1.0)
+    assert summary["pr_auc"] == pytest.approx(1.0)
+    assert summary["attack_episodes"] == 1
+    assert summary["detected_episodes"] == 1
+    assert summary["mean_episode_latency_ticks"] == pytest.approx(1.0)
+    assert summary["detection_latency_s"] == pytest.approx(0.5)
+    assert summary["post_attack_false_alarms"] == 2
+    assert summary["false_alarms_per_hour"] == pytest.approx(2400.0)
+
+
+def test_detection_metrics_handle_tied_risk_scores():
+    samples = [
+        DetectionSample(tick=0, label=False, alert=False, risk=0.5),
+        DetectionSample(tick=1, label=True, alert=False, risk=0.5),
+    ]
+
+    summary = summarize_detection(samples)
+
+    assert summary["roc_auc"] == pytest.approx(0.5)
+    assert summary["pr_auc"] == pytest.approx(0.5)
+    assert summary["missed_episodes"] == 1
 
 
 def test_pipeline_emits_cyber_evidence_every_cycle():

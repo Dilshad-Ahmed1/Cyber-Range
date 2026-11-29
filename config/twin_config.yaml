@@ -84,6 +84,34 @@ physical_faults:
       load_overload_pu: 0.10
       supply_degradation_pu: 0.05
 
+detection:
+  # Shared by the experiment runner and the live server. Defaults are the
+  # calibrated operating point from the matched simulation campaign.
+  alert_threshold: 0.70
+  persistence_cycles: 2
+  warmup_cycles: 4
+  cusum_drift: 0.20
+  cusum_threshold: 1.0
+  max_identical_frames: 2
+  # A winding cannot jump more than a few degrees per second. Steps above
+  # this rate are treated as false-data injection, not physical sensor bias.
+  max_sensor_rise_C_per_s: 2.0
+  # The first-law (power balance) expectation is command-dependent. Damping it
+  # during a safe state prevents the intervention itself from keeping CUSUM
+  # saturated after an attack ends; speed evidence is intentionally preserved.
+  safe_state_score_scale: 0.2
+  # A gradual speed ramp is detected from a sustained residual increase over
+  # this many cycles. Requiring the measured current to stay stable keeps a
+  # real load step (current changes) attributed to the physical channel.
+  ramp_window_cycles: 8
+  ramp_min_increase_pu: 0.008
+  ramp_min_positive_fraction: 0.85
+  ramp_persistence_cycles: 3
+  ramp_max_current_change_pu: 0.02
+  # Keep the safe state for a minimum dwell so a detector that sees the
+  # intervention itself cannot chatter between safe and normal operation.
+  safe_state_hold_cycles: 8
+
 security:
   # The signing key is never stored in this file. Set
   # CYBER_RANGE_COMMAND_SIGNING_KEY (base64 or hex, >= 16 bytes) to enable

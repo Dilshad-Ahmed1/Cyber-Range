@@ -42,5 +42,10 @@ def test_proposed_mode_blocks_tampered_commands_in_fmu_simulation():
     assert frame["command_attack_blocked"].any()
     assert metrics["unsafe_command_prevention_rate"] == pytest.approx(1.0)
     assert metrics["attack_success_rate"] == pytest.approx(0.0)
+    assert metrics["attack_mitigation_rate"] == pytest.approx(1.0)
+    # A blocked command is a detection event at the command boundary; the
+    # twin never sees a plant effect to detect in this short prevented run.
+    assert frame["detector_alert"].any()
+    assert metrics["recall"] == pytest.approx(1.0)
     assert any(event["decision"] == "deny" for event in audit)
     assert any(event["decision"] == "fail_safe" for event in audit)

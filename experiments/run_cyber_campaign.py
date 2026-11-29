@@ -21,9 +21,17 @@ METRICS = (
     "recall",
     "f1",
     "false_positive_rate",
+    "false_alarms_per_hour",
+    "post_attack_false_alarms",
     "detection_latency_s",
+    "roc_auc",
+    "pr_auc",
+    "missed_episodes",
+    "physical_fault_misclassification_rate",
     "attack_success_rate",
+    "attack_mitigation_rate",
     "unsafe_command_prevention_rate",
+    "unsafe_temperature_duration_s",
 )
 
 

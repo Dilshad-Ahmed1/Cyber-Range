@@ -154,6 +154,10 @@ def run_experiment(
     motor = config["induction_motor_digital_twin"]
     safety = motor.get("safety", {})
     reference_load = float(safety.get("reference_load_pu", 1.0))
+    detection_config = config.get("detection", {}) or {}
+    safe_state_hold_cycles = max(
+        0, int(detection_config.get("safe_state_hold_cycles", 8))
+    )
     step_count = math.ceil(stop_s / step_s)
     audit = SecurityAuditLog(max_events=max(1000, step_count * 3))
     signing_key = secrets.token_bytes(32)
@@ -250,6 +254,7 @@ def run_experiment(
     cyber_events = 0
     command_events = 0
     total_ticks = 0
+    safe_state_until_tick = -1
 
     with FMUPlant(
         Path(fmu_path),
@@ -338,18 +343,10 @@ def run_experiment(
                 cyber_diagnosis = "cyber"
                 detection_reason = "telemetry security policy rejected frame"
 
-            if cyber_alert:
-                cyber_events += 1
-                audit.record(
-                    SecurityEvent(
-                        category="detection",
-                        decision="alert",
-                        rule=result.cyber.attack_kind or "cyber_physical_detector",
-                        detail=detection_reason or "cyber-physical detector alert",
-                        simulation_time_s=time_s,
-                        sequence=tick,
-                    )
-                )
+            # A minimum dwell prevents safe-state chattering when the detector
+            # sees the intervention itself and briefly clears. The dwell is a
+            # response timer, not a new detection and not ground truth.
+            hold_safe_state = proposed and tick < safe_state_until_tick
 
             attempted_command = (
                 attack_command(result.command, attack_profile, time_s)
@@ -384,18 +381,29 @@ def run_experiment(
                     applied_command = _safe_command(time_s, tick, signing_key)
                     command_policy.validate(applied_command)
                     safe_state_applied = True
+                    safe_state_until_tick = max(
+                        safe_state_until_tick, tick + safe_state_hold_cycles
+                    )
                     audit.record_fail_safe(
                         reason=decision_reason,
                         simulation_time_s=time_s,
                         trial_id=applied_command.command_id,
                     )
                 else:
-                    if cyber_alert:
+                    if cyber_alert or hold_safe_state:
                         decision = "modify"
-                        decision_reason = "cyber detection; command moved to safe state"
+                        decision_reason = (
+                            "cyber detection; command moved to safe state"
+                            if cyber_alert
+                            else "safe-state dwell after cyber detection"
+                        )
                         applied_command = _safe_command(time_s, tick, signing_key)
                         command_policy.validate(applied_command)
                         safe_state_applied = True
+                        safe_state_until_tick = max(
+                            safe_state_until_tick,
+                            tick + safe_state_hold_cycles,
+                        )
                         command_blocked = unsafe_command_attempt
                         audit.record_fail_safe(
                             reason=decision_reason,
@@ -416,6 +424,28 @@ def run_experiment(
                 if cyber_alert:
                     decision = "alert_only"
                     decision_reason = "detected; detection-only mode does not intervene"
+
+            # A rejected command is itself a detection event at the command
+            # boundary. Without this, a fully prevented attack would be scored
+            # as a detector miss even though no malicious actuation reached
+            # the plant and the twin had nothing anomalous to observe.
+            if command_blocked and unsafe_command_attempt:
+                cyber_alert = True
+                cyber_diagnosis = "cyber"
+                detection_reason = "command security policy rejected tampered command"
+
+            if cyber_alert:
+                cyber_events += 1
+                audit.record(
+                    SecurityEvent(
+                        category="detection",
+                        decision="alert",
+                        rule=result.cyber.attack_kind or "cyber_physical_detector",
+                        detail=detection_reason or "cyber-physical detector alert",
+                        simulation_time_s=time_s,
+                        sequence=tick,
+                    )
+                )
 
             plant.send_command(applied_command)
             truth = plant.read_simulation_evaluation().outputs
@@ -462,7 +492,34 @@ def run_experiment(
                     "twin_score": result.cyber.twin_score if detector_enabled else 0.0,
                     "physics_score": result.cyber.physics_score if detector_enabled else 0.0,
                     "cusum_score": result.cyber.cusum_score if detector_enabled else 0.0,
+                    "sensor_jump_score": (
+                        result.cyber.sensor_jump_score if detector_enabled else 0.0
+                    ),
+                    "ramp_score": (
+                        result.cyber.ramp_score if detector_enabled else 0.0
+                    ),
+                    "ramp_increase_pu": result.cyber.ramp_increase_pu,
+                    "ramp_current_change_pu": result.cyber.ramp_current_change_pu,
+                    "replay_detected": (
+                        result.cyber.replay_detected if detector_enabled else False
+                    ),
+                    "frozen_telemetry": (
+                        result.cyber.frozen_telemetry if detector_enabled else False
+                    ),
                     "speed_residual_pu": result.cyber.speed_residual_pu,
+                    "speed_rpm_measured": float(
+                        result.measurement["speed_rpm"]
+                    ),
+                    "current_A": float(result.measurement["I_rms_A"]),
+                    "electrical_power_W": float(
+                        result.measurement["P_electrical_W"]
+                    ),
+                    "observed_power_loss_W": float(
+                        result.measurement["observed_power_loss_W"]
+                    ),
+                    "expected_loss_estimate_W": float(
+                        result.measurement["expected_loss_estimate_W"]
+                    ),
                     "temperature_residual_C": result.cyber.temperature_residual_C,
                     "power_balance_residual_pu": result.cyber.physics_residual_pu,
                     "physical_fault_detected": bool(result.detection.any_fault),

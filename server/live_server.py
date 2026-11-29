@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 import uuid
 from collections import deque
@@ -178,7 +179,11 @@ class StartTrialRequest(BaseModel):
 class LiveSession:
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
-        self.task: asyncio.Task[None] | None = None
+        self.task: asyncio.Task[None] | threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event = threading.Event()
+        self._trial_status = "idle"
+        self.trial_error: str | None = None
         self.plant: FMUPlant | None = None
         self.communication: SimulatedCommunication | None = None
         self.pipeline: TwinPipeline | None = None
@@ -209,8 +214,33 @@ class LiveSession:
         self._replay_reference: dict[str, float] | None = None
         self._attack_applied = False
 
+    def is_running(self) -> bool:
+        """Whether a live trial worker is still active."""
+        task = self.task
+        if task is None:
+            return False
+        if isinstance(task, threading.Thread):
+            return task.is_alive()
+        return not task.done()
+
+    def trial_status(self) -> str:
+        """Operational trial state for the UI and liveness probe."""
+        if self.is_running():
+            return "running"
+        return self._trial_status
+
+    def _publish(self, state: dict[str, Any]) -> None:
+        """Send a state produced on the trial thread to the asyncio loop."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._broadcast(state), loop)
+        except RuntimeError:
+            logger.exception("could not publish live state to the event loop")
+
     async def start(self, request: StartTrialRequest) -> dict[str, Any]:
-        if self.task and not self.task.done():
+        if self.is_running():
             raise RuntimeError("a live trial is already running")
         if request.scenario != "healthy" and request.scenario not in SCENARIO_DEFAULTS:
             raise ValueError(f"unsupported induction scenario: {request.scenario}")
@@ -241,6 +271,10 @@ class LiveSession:
         self.states.clear()
         self.latest_state = None
         self.security_stop = None
+        self.trial_error = None
+        self._trial_status = "running"
+        self._stop_event = threading.Event()
+        self._loop = asyncio.get_running_loop()
         self.cyber_profile = None
         self.cyber_start_tick = -1
         self.cyber_magnitude = 0.0
@@ -373,7 +407,16 @@ class LiveSession:
             audit_log=self.audit,
         )
         self.started_at = time.monotonic()
-        self.task = asyncio.create_task(self._run(config))
+        # FMPy/OpenModelica FMU calls are blocking and keep solver state that
+        # must not be interleaved with event-loop waits. Run the trial in a
+        # dedicated worker thread and pace it with a stop-aware wait.
+        self.task = threading.Thread(
+            target=self._run,
+            args=(config,),
+            name=f"trial-{self.trial_id[:8]}",
+            daemon=True,
+        )
+        self.task.start()
         return {
             "trial_id": self.trial_id,
             "scenario": self.scenario,
@@ -389,42 +432,58 @@ class LiveSession:
 
     async def stop(self) -> dict[str, Any]:
         task = self.task
-        if task is None or task.done():
+        if task is None or not self.is_running():
+            if self.task is task:
+                self.task = None
             return {
                 "stopped": False,
                 "running": False,
                 "trial_id": self.trial_id or None,
             }
 
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        if isinstance(task, asyncio.Task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("live trial task stopped with an error")
+        else:
+            self._stop_event.set()
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, task.join)
+            except Exception:
+                logger.exception("could not join the live trial worker")
 
         if self.task is task:
             self.task = None
 
         return {
             "stopped": True,
-            "running": False,
+            "running": self.is_running(),
             "trial_id": self.trial_id or None,
             "tick": self.tick,
         }
 
-    async def _run(self, config: dict[str, Any]) -> None:
+    def _run(self, config: dict[str, Any]) -> None:
         assert self.plant is not None
         assert self.communication is not None
         assert self.pipeline is not None
+        final_status = "completed"
         try:
             self.plant.start()
             try:
                 self.measurement = self.communication.read_state().as_measurement()
             except CommandSecurityError as error:
                 self._fail_safe(str(error))
+                final_status = "stopped"
                 return
             self.pipeline.reset(self.measurement)
             while self.plant.current_time_s < self.stop_s - 1e-12:
+                if self._stop_event.is_set():
+                    final_status = "stopped"
+                    break
                 cycle_start = time.perf_counter()
                 assert self.measurement is not None
                 result = self.pipeline.tick(self.measurement, self.previous_command, self.step_s)
@@ -439,12 +498,13 @@ class LiveSession:
                 state["trial"].update({
                     "trial_id": self.trial_id,
                     "fault_onset_tick": self.fault_onset_tick,
+                    "status": self._trial_status,
                     "tick_to_client_build_ms": (time.perf_counter() - cycle_start) * 1000.0,
                 })
                 self.latest_state = state
                 self.states[self.tick] = state
                 self._prune_states()
-                await self._broadcast(state)
+                self._publish(state)
                 simulation_time_s = float(self.plant.current_time_s)
                 # The detector evaluated the previous cycle's data, whose
                 # attack state was recorded when that cycle was applied.
@@ -466,6 +526,7 @@ class LiveSession:
                     # A rejected command must never leave the drive coasting on
                     # the last accepted setpoint: stop the trial on a safe command.
                     self._fail_safe(str(error))
+                    final_status = "stopped"
                     return
                 self.measurement = self._apply_measurement_attack(
                     next_state.as_measurement(), simulation_time_s
@@ -473,10 +534,45 @@ class LiveSession:
                 self._attack_applied = attack_active
                 self.previous_command = command
                 self.tick += 1
-                await asyncio.sleep(max(0.0, self.step_s - (time.perf_counter() - cycle_start)))
+                if self._stop_event.wait(
+                    max(0.0, self.step_s - (time.perf_counter() - cycle_start))
+                ):
+                    final_status = "stopped"
+                    break
+        except Exception as error:
+            # A solver or telemetry failure must be visible to operators instead
+            # of silently turning the trial into an apparently idle server.
+            self.trial_error = f"{type(error).__name__}: {error}"
+            final_status = "failed"
+            logger.exception("live trial %s stopped unexpectedly", self.trial_id)
         finally:
-            self.plant.stop()
-            self._finalize_detection_metrics()
+            if self.security_stop is not None and final_status != "failed":
+                final_status = "stopped"
+            self._trial_status = final_status
+            try:
+                self.plant.stop()
+            except Exception:
+                logger.exception("could not stop the trial plant cleanly")
+            try:
+                self._finalize_detection_metrics()
+            except Exception:
+                logger.exception("could not finalize live detection metrics")
+            self._publish_final_state()
+
+    def _publish_final_state(self) -> None:
+        """Broadcast the terminal status so connected monitors stop reporting live."""
+        state = self.latest_state
+        if state is None:
+            return
+        state.setdefault("trial", {})
+        state["trial"].update(
+            {
+                "trial_id": self.trial_id or None,
+                "status": self._trial_status,
+                "last_error": self.trial_error,
+            }
+        )
+        self._publish(state)
 
     def _apply_measurement_attack(
         self,
@@ -518,7 +614,9 @@ class LiveSession:
     def _finalize_detection_metrics(self) -> None:
         if not self.detection_samples:
             return
-        summary = summarize_detection(self.detection_samples)
+        summary = summarize_detection(
+            self.detection_samples, step_s=self.step_s
+        )
         summary.update(
             {
                 "trial_id": self.trial_id or None,
@@ -653,7 +751,7 @@ async def security_headers(request: Request, call_next):
 @app.get("/health")
 async def health() -> dict[str, Any]:
     """Unauthenticated liveness probe: status only, never study ground truth."""
-    running = bool(session.task and not session.task.done())
+    running = session.is_running()
     # Keep boundary counts for situational awareness, but no event details,
     # fail-safe reasons, or detection/confusion-matrix metrics. Detection
     # metrics are ground truth for the operator study and must not be
@@ -664,6 +762,8 @@ async def health() -> dict[str, Any]:
     security.pop("fail_safe", None)
     return {
         "running": running,
+        "status": session.trial_status(),
+        "last_error": session.trial_error,
         "tick": session.tick,
         "trial_id": session.trial_id or None,
         "scenario": session.scenario if session.trial_id else None,
@@ -678,7 +778,9 @@ async def detection_metrics() -> dict[str, Any]:
     """Token-protected detection summary for researchers and study analysis."""
     summary = session.detection_summary
     if summary is None and session.detection_samples:
-        summary = summarize_detection(session.detection_samples)
+        summary = summarize_detection(
+            session.detection_samples, step_s=session.step_s
+        )
     summary = summary or {}
     security = session.security_snapshot()
     security.pop("recent_events", None)
@@ -687,7 +789,9 @@ async def detection_metrics() -> dict[str, Any]:
     return {
         "trial_id": session.trial_id or None,
         "scenario": session.scenario if session.trial_id else None,
-        "running": bool(session.task and not session.task.done()),
+        "running": session.is_running(),
+        "status": session.trial_status(),
+        "last_error": session.trial_error,
         "detection": {
             "samples": summary.get("samples", len(session.detection_samples)),
             "attacked_samples": summary.get("attacked_samples"),
@@ -700,6 +804,14 @@ async def detection_metrics() -> dict[str, Any]:
             "f1": summary.get("f1"),
             "false_positive_rate": summary.get("false_positive_rate"),
             "detection_latency_ticks": summary.get("detection_latency_ticks"),
+            "detection_latency_s": summary.get("detection_latency_s"),
+            "roc_auc": summary.get("roc_auc"),
+            "pr_auc": summary.get("pr_auc"),
+            "attack_episodes": summary.get("attack_episodes"),
+            "detected_episodes": summary.get("detected_episodes"),
+            "missed_episodes": summary.get("missed_episodes"),
+            "false_alarms_per_hour": summary.get("false_alarms_per_hour"),
+            "post_attack_false_alarms": summary.get("post_attack_false_alarms"),
         },
         "security": security,
     }

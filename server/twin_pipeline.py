@@ -48,6 +48,19 @@ class PipelineConfig:
     rated_output_W: float = 18500.0
     rated_efficiency: float = 0.9049
     safety_buffer_C: float = 5.0
+    alert_threshold: float = 0.70
+    persistence_cycles: int = 2
+    warmup_cycles: int = 4
+    cusum_drift: float = 0.20
+    cusum_threshold: float = 1.0
+    max_identical_frames: int = 2
+    max_sensor_rise_C_per_s: float = 2.0
+    safe_state_score_scale: float = 0.2
+    ramp_window_cycles: int = 8
+    ramp_min_increase_pu: float = 0.008
+    ramp_min_positive_fraction: float = 0.85
+    ramp_persistence_cycles: int = 3
+    ramp_max_current_change_pu: float = 0.02
 
 
 @dataclass
@@ -88,6 +101,40 @@ class PipelineResult:
     timings: PipelineTimings
 
 
+def _detection_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Read detector calibration knobs; defaults preserve published behavior."""
+    detection = config.get("detection", {}) or {}
+    return {
+        "alert_threshold": float(detection.get("alert_threshold", 0.70)),
+        "persistence_cycles": max(1, int(detection.get("persistence_cycles", 2))),
+        "warmup_cycles": max(0, int(detection.get("warmup_cycles", 4))),
+        "cusum_drift": float(detection.get("cusum_drift", 0.20)),
+        "cusum_threshold": float(detection.get("cusum_threshold", 1.0)),
+        "max_identical_frames": max(1, int(detection.get("max_identical_frames", 2))),
+        "max_sensor_rise_C_per_s": float(
+            detection.get("max_sensor_rise_C_per_s", 2.0)
+        ),
+        "safe_state_score_scale": float(
+            detection.get("safe_state_score_scale", 0.2)
+        ),
+        "ramp_window_cycles": max(
+            2, int(detection.get("ramp_window_cycles", 8))
+        ),
+        "ramp_min_increase_pu": float(
+            detection.get("ramp_min_increase_pu", 0.008)
+        ),
+        "ramp_min_positive_fraction": float(
+            detection.get("ramp_min_positive_fraction", 0.85)
+        ),
+        "ramp_persistence_cycles": max(
+            1, int(detection.get("ramp_persistence_cycles", 3))
+        ),
+        "ramp_max_current_change_pu": float(
+            detection.get("ramp_max_current_change_pu", 0.02)
+        ),
+    }
+
+
 def pipeline_config_from_yaml(config: dict[str, Any]) -> PipelineConfig:
     motor = config.get("induction_motor_digital_twin", {})
     safety = motor.get("safety", {})
@@ -115,6 +162,7 @@ def pipeline_config_from_yaml(config: dict[str, Any]) -> PipelineConfig:
         rated_torque_Nm=float(motor.get("rated_torque_Nm", 120.794521)),
         rated_output_W=float(motor.get("rated_output_W", 18500.0)),
         rated_efficiency=float(motor.get("rated_efficiency", 0.9049)),
+        **_detection_config(config),
     )
 
 
@@ -231,9 +279,19 @@ class TwinPipeline:
         self.predictor = ThermalPredictor(self.estimator)
         self.detector = self._new_detector()
         self.cyber = CyberPhysicalDetector(
-            alert_threshold=0.70,
-            persistence_cycles=2,
-            warmup_cycles=4,
+            alert_threshold=self.config.alert_threshold,
+            persistence_cycles=self.config.persistence_cycles,
+            warmup_cycles=self.config.warmup_cycles,
+            cusum_drift=self.config.cusum_drift,
+            cusum_threshold=self.config.cusum_threshold,
+            max_identical_frames=self.config.max_identical_frames,
+            max_sensor_rise_C_per_s=self.config.max_sensor_rise_C_per_s,
+            safe_state_score_scale=self.config.safe_state_score_scale,
+            ramp_window_cycles=self.config.ramp_window_cycles,
+            ramp_min_increase_pu=self.config.ramp_min_increase_pu,
+            ramp_min_positive_fraction=self.config.ramp_min_positive_fraction,
+            ramp_persistence_cycles=self.config.ramp_persistence_cycles,
+            ramp_max_current_change_pu=self.config.ramp_max_current_change_pu,
         )
         self.baseline = BaselineThresholdController(
             self.config.minimum_load_pu,
@@ -322,6 +380,7 @@ class TwinPipeline:
             command=previous_command,
             rated_speed_rpm=self.config.rated_speed_rpm,
             network_anomaly_score=network_command_score(previous_command),
+            dt_s=dt_s,
         )
         timings.fault_detection_latency_ms += (time.perf_counter() - started) * 1000.0
 

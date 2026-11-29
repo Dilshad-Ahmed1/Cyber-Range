@@ -52,10 +52,42 @@ cyber diagnosis. The action is a simulation experiment, not an emergency stop
 claim. Detection-only and no-security arms intentionally omit intervention to
 provide baselines.
 
+## Scoring protocol
+
+The offline campaign and the live detection report share the same additive
+metric contract. In addition to precision, recall, F1, false-positive rate and
+first-detection latency, runs report:
+
+- `roc_auc` / `pr_auc`: ranking quality of the continuous risk score, so a
+  threshold change can be evaluated without relabelling samples.
+- `post_attack_false_alarms` / `false_alarms_per_hour`: time-based false-alarm
+  burden, including the tail after an attack window closes.
+- `attack_mitigation_rate`: share of attacked cycles neutralized by command or
+  telemetry policy rejection or by a safe-state intervention. This complements
+  `attack_success_rate`, which measures whether the attack reached the plant.
+- `physical_fault_misclassification_rate`: cyber diagnoses on attack-free
+  physical-fault cycles only; combined attack/fault cycles are not negative
+  controls.
+- `detection_precision_applicable`: false when a run has no attacked cycles, so
+  precision/F1 are not read as meaningful for normal and fault-only controls.
+
+Detection uses four independent evidence channels plus CUSUM: command/network
+policy, twin residuals, a physics first-law check, and a sustained-ramp channel.
+The ramp channel requires a nearly monotonic speed-residual increase with a
+stable measured current, so a real load step stays on the physical channel.
+Replay requires a timestamp signal; identical frames with advancing timestamps
+are reported as frozen telemetry and are not treated as a cyber replay.
+Accumulated drift is drained once raw evidence clears and is not allowed to
+relabel a physical fault as an attack. Under a safe-state command only the
+command-dependent physics expectation is damped, so the speed mismatch that
+justifies continued intervention remains visible; a minimum dwell keeps the
+response from chattering through the intervention transient.
+
 ## Validation and limitations
 
 - Run the matched scenario matrix and report precision, recall, F1,
-  false-positive rate, latency, attack success, and unsafe-command prevention.
+  false-positive rate, latency, attack success, mitigation, and unsafe-command
+  prevention.
 - Include normal operation, cyber-only, physical-fault-only, and combined
   attack/fault cases.
 - Keep hidden FMU state separate from detector inputs.

@@ -117,6 +117,17 @@ def _render_live_state(state: dict) -> None:
         f"tick {state.get('tick', 0)} · "
         f"simulation {float(state.get('simulation_time_s', 0.0)):.1f} s"
     )
+    trial = state.get("trial") or {}
+    trial_status = trial.get("status")
+    if trial_status == "failed":
+        st.error(
+            "Trial stopped unexpectedly: "
+            f"{trial.get('last_error') or 'unknown error'}"
+        )
+    elif trial_status == "completed":
+        st.success("Trial completed.")
+    elif trial_status == "stopped":
+        st.warning("Trial was stopped before the requested end time.")
     first, second, third, fourth = st.columns(4)
     first.metric("Cyber verdict", detection_label)
     second.metric("Diagnosis", cyber.get("diagnosis", "none"))
@@ -223,12 +234,21 @@ def _render_live_workspace() -> None:
         st.error(f"Simulation server is unavailable: {_request_error(error)}")
 
     if health is not None:
+        status = health.get("status") or (
+            "running" if health.get("running") else "idle"
+        )
         st.write(
-            f"**Server:** {'running' if health.get('running') else 'idle'} · "
-            f"**Active trial:** {health.get('trial_id') or 'none'} · "
+            f"**Server:** online · "
+            f"**Trial:** {status} · "
+            f"**Trial ID:** {health.get('trial_id') or 'none'} · "
             f"**API authentication:** "
             f"{'required' if health.get('auth_required') else 'optional'}"
         )
+        if status == "failed":
+            st.error(
+                "The last trial stopped unexpectedly: "
+                f"{health.get('last_error') or 'unknown error'}"
+            )
         if health.get("auth_required") and not token:
             st.warning("Enter the bearer token before controlling this server.")
 
@@ -332,9 +352,29 @@ def _render_live_workspace() -> None:
         live_monitor()
     else:
         state = st.session_state.get("cyber_live_state")
-        if state:
+        running_trial = (
+            health.get("trial_id") if health and health.get("running") else None
+        )
+        state_trial = (state or {}).get("trial", {}).get("trial_id")
+        if health and health.get("running") and (
+            state is None or state_trial != running_trial
+        ):
+            # Show an already-running trial without requiring a manual refresh.
+            refresh_and_render()
+        elif state:
             _render_live_state(state)
-        elif not health or not health.get("running"):
+        elif health is None:
+            pass
+        elif health.get("status") == "failed":
+            st.error(
+                "The last trial stopped unexpectedly: "
+                f"{health.get('last_error') or 'unknown error'}"
+            )
+        elif health.get("status") == "completed":
+            st.info(
+                "The last trial has finished. Start a new trial to monitor it."
+            )
+        else:
             st.info("Start a trial, or connect to a running simulation to inspect it.")
 
     if st.session_state.get("cyber_live_state") and st.button(

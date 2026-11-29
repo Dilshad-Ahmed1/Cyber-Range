@@ -69,6 +69,44 @@ The exporter checks the model/MSL versions, builds FMI 2.0 Co-Simulation, and
 validates required variables. The model provenance and limitations are in
 [INDUCTION_MOTOR_REFERENCE.md](INDUCTION_MOTOR_REFERENCE.md).
 
+## Quick start (Linux/macOS)
+
+The wrappers in `scripts/` resolve the repository root themselves, so they can
+be called from any working directory. First-time setup:
+
+```bash
+./scripts/setup.sh
+./scripts/export_fmu.sh   # requires OpenModelica 1.27.1 with MSL 4.1.0
+```
+
+Start the simulation API and the Streamlit monitor together (Ctrl-C stops
+both):
+
+```bash
+./scripts/start.sh
+```
+
+Open `http://127.0.0.1:8501` and set the server URL to
+`http://127.0.0.1:8000`. If `CYBER_RANGE_API_TOKEN` is set on the server,
+enter the same value in the UI. Logs are written under `results/logs/`.
+
+Other tasks:
+
+```bash
+./scripts/test.sh                     # pytest (extra arguments forwarded)
+./scripts/campaign.sh                 # core campaign with documented defaults
+./scripts/campaign.sh --scenario all  # full campaign
+./scripts/live_server.sh              # API only
+./scripts/ui.sh                       # UI only (second terminal)
+./scripts/validate.sh                 # nominal FMU validation
+./scripts/export_fmu.sh --force       # regenerate the FMU
+```
+
+Useful environment variables: `PYTHON_BIN` (interpreter used by `setup.sh`),
+`OMC` or `OPENMODELICAHOME` (FMU export), `CYBER_RANGE_HOST` and
+`CYBER_RANGE_PORT` (API), `STREAMLIT_PORT` (UI), and `CYBER_RANGE_API_TOKEN`.
+When changing `CYBER_RANGE_PORT`, update the server URL in the UI as well.
+
 ## Run cybersecurity experiments
 
 The default `core` campaign includes normal operation, command tampering, a
