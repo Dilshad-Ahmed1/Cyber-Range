@@ -31,7 +31,7 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Compile sources
-        run: python -m compileall -q analysis communication control cybersecurity experiments faults integration plant prediction server simulation twin ui
+        run: python -m compileall -q analysis communication control cybersecurity estimation experiments faults plant prediction server simulation twin ui
 
       - name: Run tests
         run: python -m pytest -q
