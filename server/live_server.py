@@ -8,10 +8,12 @@ import logging
 import math
 import os
 import random
+import secrets
 import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +29,12 @@ from fastapi import (
 from pydantic import BaseModel, field_validator
 
 from control.baseline_controller import ControlCommand
-from communication.audit import SecurityAuditLog
+from communication.audit import SecurityAuditLog, SecurityEvent
 from communication.security import (
     CommandSecurityError,
     CommandSecurityPolicy,
     decode_signing_key,
+    sign_command,
     safe_stop_command,
 )
 from communication.simulated import SimulatedCommunication
@@ -45,8 +48,11 @@ from cybersecurity.metrics import DetectionSample, summarize_detection
 from plant.simulated.fmu_plant import FMUPlant
 from server.auth import (
     configured_api_token,
+    configured_demo_token,
     require_api_token,
+    require_demo_token,
     websocket_token_allowed,
+    websocket_uses_demo_token,
 )
 from server.state_schema import build_state
 from server.twin_pipeline import TwinPipeline, pipeline_config_from_yaml
@@ -61,6 +67,7 @@ MIN_STOP_S = 1.0
 MAX_STOP_S = 7200.0
 MAX_TRIAL_TICKS = 100_000
 MAX_CYBER_MAGNITUDE = 10_000.0
+MAX_DEMO_ATTACK_DURATION_S = 60.0
 
 
 def resolve_fmu_path(raw: str | Path) -> Path:
@@ -138,6 +145,8 @@ class StartTrialRequest(BaseModel):
     cyber_start_s: float | None = None
     cyber_duration_s: float | None = None
     cyber_magnitude: float | None = None
+    security_mode: str = "prevention"
+    remote_demo_enabled: bool = False
 
     @field_validator("trial_id")
     @classmethod
@@ -176,6 +185,57 @@ class StartTrialRequest(BaseModel):
     def _check_fmu(cls, value: str) -> str:
         return str(resolve_fmu_path(value))
 
+
+    @field_validator("security_mode")
+    @classmethod
+    def _check_security_mode(cls, value: str) -> str:
+        if value not in {"no_detection", "detection_only", "prevention"}:
+            raise ValueError(
+                "security_mode must be no_detection, detection_only, or prevention"
+            )
+        return value
+
+    @field_validator("remote_demo_enabled")
+    @classmethod
+    def _check_remote_demo_token(cls, value: bool) -> bool:
+        if value:
+            if configured_api_token() is None:
+                raise ValueError(
+                    "CYBER_RANGE_API_TOKEN must be configured before enabling remote demo attacks"
+                )
+            if configured_demo_token() is None:
+                raise ValueError(
+                    "CYBER_RANGE_DEMO_TOKEN must be configured before enabling remote demo attacks"
+                )
+        return value
+
+
+class DemoAttackRequest(BaseModel):
+    kind: str
+    duration_s: float = 15.0
+
+    @field_validator("kind")
+    @classmethod
+    def _check_kind(cls, value: str) -> str:
+        try:
+            return CyberAttackKind(value).value
+        except ValueError as error:
+            raise ValueError(f"unsupported cyber attack: {value}") from error
+
+    @field_validator("duration_s")
+    @classmethod
+    def _check_duration(cls, value: float) -> float:
+        if (
+            not math.isfinite(value)
+            or value < 1.0
+            or value > MAX_DEMO_ATTACK_DURATION_S
+        ):
+            raise ValueError(
+                f"duration_s must be between 1 and {MAX_DEMO_ATTACK_DURATION_S}"
+            )
+        return value
+
+
 class LiveSession:
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
@@ -189,6 +249,7 @@ class LiveSession:
         self.pipeline: TwinPipeline | None = None
         self.injector = None
         self.measurement: dict[str, float] | None = None
+        self.raw_measurement: dict[str, float] | None = None
         self.previous_command = ControlCommand(1.0, 1.0, 1.0)
         self.latest_state: dict[str, Any] | None = None
         self.states: dict[int, dict[str, Any]] = {}
@@ -207,6 +268,14 @@ class LiveSession:
         self.cyber_profile: CyberAttackProfile | None = None
         self.cyber_start_tick = -1
         self.cyber_magnitude = 0.0
+        self.security_mode = "prevention"
+        self.remote_demo_enabled = False
+        self.signing_key: bytes | None = None
+        self._attack_lock = threading.Lock()
+        self._demo_attack_used = False
+        self._telemetry_filter_active = False
+        self._last_simulation_time_s = 0.0
+        self._cyber_config: dict[str, Any] = {}
         self.detection_samples: list[DetectionSample] = []
         self.detection_summary: dict[str, Any] | None = None
         self.security_dir = Path("results/security")
@@ -278,6 +347,12 @@ class LiveSession:
         self.cyber_profile = None
         self.cyber_start_tick = -1
         self.cyber_magnitude = 0.0
+        self.security_mode = request.security_mode
+        self.remote_demo_enabled = request.remote_demo_enabled
+        self.signing_key = None
+        self._demo_attack_used = False
+        self._telemetry_filter_active = False
+        self._last_simulation_time_s = 0.0
         self.detection_samples = []
         self.detection_summary = None
         self._replay_buffer.clear()
@@ -304,6 +379,7 @@ class LiveSession:
             parameters=trial_config.get("scenarios", {}).get(request.scenario),
         )
         cyber_config = config.get("cyber_attacks", {}) or {}
+        self._cyber_config = cyber_config
         if request.cyber_attack is not None:
             try:
                 cyber_kind = CyberAttackKind(request.cyber_attack)
@@ -364,17 +440,37 @@ class LiveSession:
                     )
                 ),
             )
+            self._demo_attack_used = True
         security_config = config.get("security", {}) or {}
         self.max_retained_states = max(100, int(security_config.get("max_retained_states", 20000)))
         self.max_websocket_clients = max(1, int(security_config.get("max_websocket_clients", 32)))
         self.audit, self.security_policy, signing_key = build_security_context(
             config, self.trial_id
         )
+        if self.security_mode == "prevention":
+            self.signing_key = signing_key or secrets.token_bytes(32)
+            self.security_policy = CommandSecurityPolicy(
+                signing_key=self.signing_key,
+                require_signature=True,
+                seen_ids_path=Path(
+                    str(security_config.get("audit_dir", "results/security"))
+                )
+                / "command_ids.json",
+            )
+        else:
+            self.signing_key = None
+            self.security_policy = CommandSecurityPolicy(
+                allowed_sources=frozenset(
+                    {"controller", "attacker", "safety_controller"}
+                ),
+                max_speed_pu=1.1,
+                max_load_pu=1.5,
+            )
         self.security_dir = Path(str(security_config.get("audit_dir", "results/security")))
         self.pipeline = TwinPipeline(
             request.controller,
             pipeline_config_from_yaml(config),
-            signing_key=signing_key,
+            signing_key=self.signing_key,
         )
         def modify_plant_inputs(
             simulation_time_s: float,
@@ -422,6 +518,8 @@ class LiveSession:
             "scenario": self.scenario,
             "fault_onset_tick": self.fault_onset_tick,
             "step_s": self.step_s,
+            "security_mode": self.security_mode,
+            "remote_demo_enabled": self.remote_demo_enabled,
             "cyber_attack": (
                 self.cyber_profile.kind.value
                 if self.cyber_profile is not None
@@ -429,6 +527,85 @@ class LiveSession:
             ),
             "cyber_start_tick": self.cyber_start_tick,
         }
+
+    def inject_demo_attack(self, request: DemoAttackRequest) -> dict[str, Any]:
+        """Queue one bounded profile against the explicitly enabled simulation."""
+        if not self.remote_demo_enabled:
+            raise RuntimeError("the motor operator has not enabled remote demo attacks")
+        if not self.is_running():
+            raise RuntimeError("a live motor simulation is not running")
+        with self._attack_lock:
+            if self._demo_attack_used or self.cyber_profile is not None:
+                raise RuntimeError("this trial has already been assigned an attack")
+            kind = CyberAttackKind(request.kind)
+            defaults = (self._cyber_config.get("scenarios") or {}).get(
+                kind.value, {}
+            ) or {}
+            start_time_s = max(0.0, self._last_simulation_time_s)
+            self.cyber_profile = CyberAttackProfile(
+                kind=kind,
+                start_time_s=start_time_s,
+                magnitude=float(defaults.get("magnitude", 0.0)),
+                duration_s=request.duration_s,
+                command_magnitude=float(
+                    defaults.get(
+                        "command_magnitude",
+                        defaults.get("magnitude", 0.0),
+                    )
+                ),
+                measurement_magnitude=float(
+                    defaults.get(
+                        "measurement_magnitude",
+                        defaults.get("magnitude", 0.0),
+                    )
+                ),
+            )
+            self.cyber_start_tick = self.tick
+            self.cyber_magnitude = self.cyber_profile.magnitude
+            self._demo_attack_used = True
+            self.audit.record(
+                SecurityEvent(
+                    category="demo_attack",
+                    decision="accepted",
+                    rule=kind.value,
+                    detail=(
+                        "predefined simulation attack accepted; "
+                        f"duration_s={request.duration_s:g}"
+                    ),
+                    source="remote_demo",
+                    simulation_time_s=start_time_s,
+                    sequence=self.tick,
+                )
+            )
+        return {
+            "accepted": True,
+            "trial_id": self.trial_id,
+            "attack_kind": kind.value,
+            "start_tick": self.cyber_start_tick,
+            "duration_s": request.duration_s,
+            "security_mode": self.security_mode,
+        }
+
+    def _attack_profile(self) -> CyberAttackProfile | None:
+        with self._attack_lock:
+            return self.cyber_profile
+
+    def _safe_demo_command(self, simulation_time_s: float, tick: int) -> ControlCommand:
+        command = ControlCommand(
+            load_torque_pu=0.0,
+            requested_speed_pu=0.5,
+            cooling_flow_pu=1.0,
+            timestamp_s=max(0.0, simulation_time_s),
+            command_id=f"demo-safe-state-{self.trial_id}-{tick}",
+            source="safety_controller",
+            metadata={"decision": "safe_state", "origin": "demo_prevention"},
+        )
+        if self.signing_key is not None:
+            command = replace(
+                command,
+                signature=sign_command(command, self.signing_key),
+            )
+        return command
 
     async def stop(self) -> dict[str, Any]:
         task = self.task
@@ -474,7 +651,12 @@ class LiveSession:
         try:
             self.plant.start()
             try:
-                self.measurement = self.communication.read_state().as_measurement()
+                self.raw_measurement = (
+                    self.communication.read_state().as_measurement()
+                )
+                self.measurement = self._apply_measurement_attack(
+                    self.raw_measurement, self.plant.current_time_s
+                )
             except CommandSecurityError as error:
                 self._fail_safe(str(error))
                 final_status = "stopped"
@@ -486,50 +668,170 @@ class LiveSession:
                     break
                 cycle_start = time.perf_counter()
                 assert self.measurement is not None
-                result = self.pipeline.tick(self.measurement, self.previous_command, self.step_s)
-                state = build_state(
-                    self.tick,
-                    self.plant.current_time_s,
-                    self.scenario,
-                    result.twin_measurement,
-                    result,
-                    security=self.security_snapshot(),
+                result = self.pipeline.tick(
+                    self.measurement,
+                    self.previous_command,
+                    self.step_s,
+                    cyber_detection_enabled=self.security_mode != "no_detection",
                 )
-                state["trial"].update({
-                    "trial_id": self.trial_id,
-                    "fault_onset_tick": self.fault_onset_tick,
-                    "status": self._trial_status,
-                    "tick_to_client_build_ms": (time.perf_counter() - cycle_start) * 1000.0,
-                })
-                self.latest_state = state
-                self.states[self.tick] = state
-                self._prune_states()
-                self._publish(state)
                 simulation_time_s = float(self.plant.current_time_s)
+                self._last_simulation_time_s = simulation_time_s
                 # The detector evaluated the previous cycle's data, whose
                 # attack state was recorded when that cycle was applied.
                 self._record_detection(result)
                 actual_step = min(self.step_s, self.stop_s - simulation_time_s)
-                command = result.command
+                profile = self._attack_profile()
                 attack_active = bool(
-                    self.cyber_profile is not None
-                    and self.cyber_profile.active(simulation_time_s)
+                    profile is not None and profile.active(simulation_time_s)
                 )
-                if attack_active:
-                    command = attack_command(
-                        command, self.cyber_profile, simulation_time_s
+                attacker_command = (
+                    attack_command(result.command, profile, simulation_time_s)
+                    if attack_active and profile is not None
+                    else result.command
+                )
+                command = attacker_command
+                decision = "allow"
+                decision_reason = "command passed to simulated motor"
+                if self.security_mode == "prevention" and result.cyber.alert:
+                    self._telemetry_filter_active = True
+                    command = self._safe_demo_command(
+                        simulation_time_s, self.tick
+                    )
+                    decision = "safe_state"
+                    decision_reason = (
+                        result.cyber.reason or "persistent cyber evidence"
+                    )
+                    self.audit.record(
+                        SecurityEvent(
+                            category="command",
+                            decision="fail_safe",
+                            rule="cyber_detection",
+                            detail=decision_reason,
+                            source=command.source,
+                            command_id=command.command_id,
+                            simulation_time_s=simulation_time_s,
+                            sequence=self.tick,
+                        )
                     )
                 try:
                     self.communication.send_command(command)
-                    next_state = self.communication.step(actual_step)
                 except CommandSecurityError as error:
-                    # A rejected command must never leave the drive coasting on
-                    # the last accepted setpoint: stop the trial on a safe command.
-                    self._fail_safe(str(error))
-                    final_status = "stopped"
-                    return
+                    if self.security_mode != "prevention":
+                        raise
+                    decision = "blocked_safe_state"
+                    decision_reason = str(error)
+                    command = self._safe_demo_command(
+                        simulation_time_s, self.tick
+                    )
+                    try:
+                        self.communication.send_command(command)
+                    except CommandSecurityError as safe_error:
+                        self._fail_safe(
+                            f"prevention command rejected: {safe_error}"
+                        )
+                        final_status = "stopped"
+                        return
+
+                current_raw = self.raw_measurement or self.measurement
+                observed = self.measurement
+                displayed_channels = {
+                    "timestamp_s",
+                    "T_sensor_C",
+                    "T_frame_C",
+                    "speed_rpm",
+                    "I_rms_A",
+                    "P_electrical_W",
+                    "P_shaft_W",
+                    "torque_load_Nm",
+                }
+                command_channels = (
+                    "load_torque_pu",
+                    "requested_speed_pu",
+                    "cooling_flow_pu",
+                )
+                live_io = {
+                    "attack": {
+                        "kind": profile.kind.value if profile else None,
+                        "active": attack_active,
+                        "remote_enabled": self.remote_demo_enabled,
+                    },
+                    "command": {
+                        "controller": {
+                            name: float(getattr(result.command, name))
+                            for name in command_channels
+                        },
+                        "attacker": {
+                            name: float(getattr(attacker_command, name))
+                            for name in command_channels
+                        },
+                        "applied": {
+                            name: float(getattr(command, name))
+                            for name in command_channels
+                        },
+                        "modified": any(
+                            getattr(attacker_command, name)
+                            != getattr(result.command, name)
+                            for name in command_channels
+                        ),
+                        "decision": decision,
+                        "reason": decision_reason,
+                    },
+                    "telemetry": {
+                        "plant": {
+                            name: float(value)
+                            for name, value in current_raw.items()
+                            if name in displayed_channels
+                        },
+                        "observed": {
+                            name: float(value)
+                            for name, value in observed.items()
+                            if name in displayed_channels
+                        },
+                        "modified_channels": [
+                            name
+                            for name, value in observed.items()
+                            if name in current_raw
+                            and name in displayed_channels
+                            and value != current_raw[name]
+                        ],
+                        "decision": (
+                            "sanitize_after_alert"
+                            if self.security_mode == "prevention"
+                            and result.cyber.alert
+                            else "observe"
+                        ),
+                    },
+                }
+                state = build_state(
+                    self.tick,
+                    simulation_time_s,
+                    self.scenario,
+                    result.twin_measurement,
+                    result,
+                    security=self.security_snapshot(),
+                    security_mode=self.security_mode,
+                    live_io=live_io,
+                )
+                state["trial"].update(
+                    {
+                        "trial_id": self.trial_id,
+                        "fault_onset_tick": self.fault_onset_tick,
+                        "status": self._trial_status,
+                        "tick_to_client_build_ms": (
+                            time.perf_counter() - cycle_start
+                        )
+                        * 1000.0,
+                    }
+                )
+                self.latest_state = state
+                self.states[self.tick] = state
+                self._prune_states()
+                self._publish(state)
+
+                next_state = self.communication.step(actual_step)
+                self.raw_measurement = next_state.as_measurement()
                 self.measurement = self._apply_measurement_attack(
-                    next_state.as_measurement(), simulation_time_s
+                    self.raw_measurement, simulation_time_s + actual_step
                 )
                 self._attack_applied = attack_active
                 self.previous_command = command
@@ -581,11 +883,15 @@ class LiveSession:
     ) -> dict[str, float]:
         """Inject telemetry-path attacks after transport validation."""
         self._replay_buffer.append(dict(measurement))
-        if self.cyber_profile is None:
+        profile = self._attack_profile()
+        if profile is None or (
+            self.security_mode == "prevention"
+            and self._telemetry_filter_active
+        ):
             return measurement
-        if not self.cyber_profile.active(simulation_time_s):
+        if not profile.active(simulation_time_s):
             return measurement
-        if self.cyber_profile.kind is CyberAttackKind.REPLAY:
+        if profile.kind is CyberAttackKind.REPLAY:
             # A real replay resends one captured frame, not a rolling window
             # of different old frames. A fixed reference keeps the fingerprint
             # and timestamp stable so the detector can classify it.
@@ -596,7 +902,7 @@ class LiveSession:
             reference = None
         return attack_measurement(
             measurement,
-            self.cyber_profile,
+            profile,
             simulation_time_s,
             replay_measurement=reference,
         )
@@ -743,6 +1049,7 @@ async def security_headers(request: Request, call_next):
         "/trials/start",
         "/trials/stop",
         "/trials/detection",
+        "/demo/attack",
     }:
         response.headers.setdefault("Cache-Control", "no-store")
     return response
@@ -767,8 +1074,11 @@ async def health() -> dict[str, Any]:
         "tick": session.tick,
         "trial_id": session.trial_id or None,
         "scenario": session.scenario if session.trial_id else None,
+        "security_mode": session.security_mode if session.trial_id else None,
+        "remote_demo_enabled": session.remote_demo_enabled,
         "schema_version": "twin_state_v1",
         "auth_required": configured_api_token() is not None,
+        "demo_auth_required": configured_demo_token() is not None,
         "security": security,
     }
 
@@ -832,9 +1142,23 @@ async def stop_trial() -> dict[str, Any]:
     return await session.stop()
 
 
+@app.post(
+    "/demo/attack",
+    dependencies=[Depends(require_demo_token)],
+)
+async def inject_demo_attack(request: DemoAttackRequest) -> dict[str, Any]:
+    try:
+        return session.inject_demo_attack(request)
+    except RuntimeError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
-    if not websocket_token_allowed(websocket):
+    if not websocket_token_allowed(websocket) or (
+        websocket_uses_demo_token(websocket)
+        and (not session.remote_demo_enabled or not session.is_running())
+    ):
         await websocket.close(code=1008)
         return
     if len(session.clients) >= session.max_websocket_clients:
@@ -863,6 +1187,11 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--ws-max-size", type=int, default=1_048_576)
     args = parser.parse_args()
+    if args.host not in {"127.0.0.1", "localhost", "::1"}:
+        if configured_api_token() is None:
+            parser.error(
+                "CYBER_RANGE_API_TOKEN is required when binding beyond loopback"
+            )
     uvicorn.run(
         app,
         host=args.host,

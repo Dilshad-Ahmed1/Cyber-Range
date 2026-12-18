@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from communication.audit import SecurityAuditLog, SecurityEvent
 from server.live_server import (
+    DemoAttackRequest,
     MAX_STOP_S,
     StartTrialRequest,
     app,
@@ -18,6 +19,7 @@ from server.live_server import (
 @pytest.fixture()
 def client(monkeypatch):
     monkeypatch.delenv("CYBER_RANGE_API_TOKEN", raising=False)
+    monkeypatch.delenv("CYBER_RANGE_DEMO_TOKEN", raising=False)
     return TestClient(app)
 
 
@@ -41,11 +43,14 @@ def test_auth_is_optional_on_loopback_when_token_unset(client):
 
 def test_health_reports_auth_requirement_without_leaking_token(client, monkeypatch):
     monkeypatch.setenv("CYBER_RANGE_API_TOKEN", "unit-test-token")
+    monkeypatch.setenv("CYBER_RANGE_DEMO_TOKEN", "demo-only-token")
 
     payload = client.get("/health").json()
 
     assert payload["auth_required"] is True
+    assert payload["demo_auth_required"] is True
     assert "unit-test-token" not in json.dumps(payload)
+    assert "demo-only-token" not in json.dumps(payload)
 
 
 def test_websocket_rejects_missing_token_and_accepts_valid_token(client, monkeypatch):
@@ -60,6 +65,27 @@ def test_websocket_rejects_missing_token_and_accepts_valid_token(client, monkeyp
     assert error.value.code == 1008
 
     with client.websocket_connect("/ws?token=websocket-test-token"):
+        pass
+
+
+def test_websocket_accepts_separate_demo_token_for_remote_monitoring(
+    client,
+    monkeypatch,
+):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("CYBER_RANGE_DEMO_TOKEN", "remote-demo-token")
+    monkeypatch.setattr(session, "latest_state", None)
+    monkeypatch.setattr(session, "remote_demo_enabled", False)
+    monkeypatch.setattr(session, "is_running", lambda: True)
+
+    with pytest.raises(WebSocketDisconnect) as error:
+        with client.websocket_connect("/ws?token=remote-demo-token"):
+            pass
+    assert error.value.code == 1008
+
+    monkeypatch.setattr(session, "remote_demo_enabled", True)
+    with client.websocket_connect("/ws?token=remote-demo-token"):
         pass
 
 
@@ -141,6 +167,7 @@ def test_start_request_enforces_bounds_and_identifiers():
     valid = StartTrialRequest()
     assert valid.step_s == 0.5
     assert valid.trial_id is None
+    assert valid.security_mode == "prevention"
 
     with pytest.raises(ValidationError):
         StartTrialRequest(trial_id="trial-not-uuid")
@@ -152,6 +179,8 @@ def test_start_request_enforces_bounds_and_identifiers():
         StartTrialRequest(stop_s=MAX_STOP_S + 1.0)
     with pytest.raises(ValidationError):
         StartTrialRequest(cyber_magnitude=float("nan"))
+    with pytest.raises(ValidationError, match="security_mode"):
+        StartTrialRequest(security_mode="monitor_everything")
 
 
 def test_start_request_normalizes_uuid_trial_id():
@@ -160,6 +189,83 @@ def test_start_request_normalizes_uuid_trial_id():
     )
 
     assert request.trial_id == "6f1a2f7e-3f1f-4a5d-9b0f-1d2c3b4a5e6f"
+
+
+def test_remote_demo_opt_in_requires_demo_token(client, monkeypatch):
+    with pytest.raises(ValidationError, match="CYBER_RANGE_API_TOKEN"):
+        StartTrialRequest(remote_demo_enabled=True)
+
+    monkeypatch.setenv("CYBER_RANGE_API_TOKEN", "operator-token")
+    with pytest.raises(ValidationError, match="CYBER_RANGE_DEMO_TOKEN"):
+        StartTrialRequest(remote_demo_enabled=True)
+
+    monkeypatch.setenv("CYBER_RANGE_DEMO_TOKEN", "demo-token")
+    request = StartTrialRequest(remote_demo_enabled=True)
+
+    assert request.remote_demo_enabled is True
+
+
+def test_remote_demo_attacks_require_separate_token_and_operator_opt_in(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(session, "remote_demo_enabled", True)
+    monkeypatch.setattr(session, "cyber_profile", None)
+    monkeypatch.setattr(session, "_demo_attack_used", False)
+    monkeypatch.setattr(session, "trial_id", "demo-trial")
+    monkeypatch.setattr(session, "security_mode", "detection_only")
+    monkeypatch.setattr(session, "tick", 4)
+    monkeypatch.setattr(session, "_last_simulation_time_s", 2.0)
+    monkeypatch.setattr(session, "audit", SecurityAuditLog())
+    monkeypatch.setattr(session, "is_running", lambda: True)
+    monkeypatch.setattr(session, "_cyber_config", {
+        "scenarios": {
+            "command_tampering": {
+                "magnitude": 0.3,
+                "command_magnitude": 0.3,
+            }
+        }
+    })
+    monkeypatch.setenv("CYBER_RANGE_DEMO_TOKEN", "demo-only-token")
+
+    assert client.post(
+        "/demo/attack",
+        json={"kind": "command_tampering", "duration_s": 5},
+    ).status_code == 401
+    assert client.post(
+        "/demo/attack",
+        headers={"Authorization": "Bearer wrong-token"},
+        json={"kind": "command_tampering", "duration_s": 5},
+    ).status_code == 401
+
+    response = client.post(
+        "/demo/attack",
+        headers={"Authorization": "Bearer demo-only-token"},
+        json={"kind": "command_tampering", "duration_s": 5},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["accepted"] is True
+    assert response.json()["attack_kind"] == "command_tampering"
+    assert session.cyber_profile is not None
+    assert session.cyber_profile.kind.value == "command_tampering"
+    assert any(
+        event["category"] == "demo_attack"
+        for event in session.audit.recent()
+    )
+    duplicate = client.post(
+        "/demo/attack",
+        headers={"Authorization": "Bearer demo-only-token"},
+        json={"kind": "replay", "duration_s": 5},
+    )
+    assert duplicate.status_code == 409
+
+
+def test_demo_attack_request_rejects_unlisted_profiles_and_long_duration():
+    with pytest.raises(ValidationError):
+        DemoAttackRequest(kind="custom_command", duration_s=5)
+    with pytest.raises(ValidationError):
+        DemoAttackRequest(kind="replay", duration_s=MAX_STOP_S)
 
 
 def test_human_study_response_endpoint_is_not_part_of_the_cyber_api(client):

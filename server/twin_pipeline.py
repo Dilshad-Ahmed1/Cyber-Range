@@ -350,6 +350,8 @@ class TwinPipeline:
         raw_measurement: dict[str, float],
         previous_command: ControlCommand,
         dt_s: float,
+        *,
+        cyber_detection_enabled: bool = True,
     ) -> PipelineResult:
         measurement = self.adapt_measurement(raw_measurement)
         twin_values = self.twin_measurement(measurement)
@@ -374,14 +376,27 @@ class TwinPipeline:
         timings.fault_detection_latency_ms = (time.perf_counter() - started) * 1000.0
 
         started = time.perf_counter()
-        cyber_evidence = self.cyber.evaluate(
-            measurement=twin_values,
-            estimate=estimate,
-            command=previous_command,
-            rated_speed_rpm=self.config.rated_speed_rpm,
-            network_anomaly_score=network_command_score(previous_command),
-            dt_s=dt_s,
-        )
+        if cyber_detection_enabled:
+            cyber_evidence = self.cyber.evaluate(
+                measurement=twin_values,
+                estimate=estimate,
+                command=previous_command,
+                rated_speed_rpm=self.config.rated_speed_rpm,
+                network_anomaly_score=network_command_score(previous_command),
+                dt_s=dt_s,
+            )
+        else:
+            cyber_evidence = CyberPhysicalEvidence(
+                network_score=0.0,
+                twin_score=0.0,
+                combined_score=0.0,
+                network_alert=False,
+                twin_alert=False,
+                combined_alert=False,
+                speed_residual_pu=0.0,
+                temperature_residual_C=0.0,
+                reason="cyber detection disabled by operator",
+            )
         timings.fault_detection_latency_ms += (time.perf_counter() - started) * 1000.0
 
         started = time.perf_counter()

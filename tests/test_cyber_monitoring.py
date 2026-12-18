@@ -506,6 +506,22 @@ def test_pipeline_emits_cyber_evidence_every_cycle():
 
     assert result.cyber.diagnosis in {"none", "suspect"}
     assert 0.0 <= result.cyber.risk_score <= 1.0
+
+
+def test_pipeline_can_disable_cyber_detection_for_live_baseline():
+    pipeline = TwinPipeline(controller_name="constrained")
+    pipeline.reset(dict(MEASUREMENT))
+
+    result = pipeline.tick(
+        dict(MEASUREMENT),
+        ControlCommand(),
+        0.5,
+        cyber_detection_enabled=False,
+    )
+
+    assert result.cyber.alert is False
+    assert result.cyber.risk_score == 0.0
+    assert result.cyber.reason == "cyber detection disabled by operator"
     assert result.cyber.reason
 
 

@@ -24,6 +24,36 @@ RESULTS_ROOT = ROOT / "results" / "cybersecurity"
 DEFAULT_FMU = ROOT / "models" / "InductionMotorDigitalTwin18kW.fmu"
 ATTACKS = ["none", *(kind.value for kind in CyberAttackKind)]
 PHYSICAL_FAULTS = ["none", *sorted(SCENARIO_DEFAULTS)]
+SECURITY_MODE_LABELS = {
+    "No detection": "no_detection",
+    "Detection only": "detection_only",
+    "Prevention": "prevention",
+}
+ATTACK_DETAILS = {
+    "unauthorized_command": (
+        "Simulates a command from an untrusted source that requests a speed "
+        "setpoint beyond the normal controller request."
+    ),
+    "command_tampering": (
+        "Changes the controller's load-torque command before it reaches the "
+        "simulated motor."
+    ),
+    "sensor_spoofing": (
+        "Offsets the reported winding-temperature sensor while the FMU plant "
+        "continues to evolve normally."
+    ),
+    "replay": (
+        "Resends a previously observed telemetry frame to demonstrate stale "
+        "or replayed data detection."
+    ),
+    "false_data_injection": (
+        "Changes the reported speed telemetry and command-path load request."
+    ),
+    "gradual_manipulation": (
+        "Ramps reported speed and load-command values gradually over the "
+        "selected interval."
+    ),
+}
 METRIC_COLUMNS = [
     "scenario",
     "security_mode",
@@ -104,6 +134,8 @@ def _render_live_state(state: dict) -> None:
     scores = cyber.get("scores") or {}
     residuals = cyber.get("residuals") or {}
     controller = state.get("controller") or {}
+    thermal = state.get("estimated_thermal") or {}
+    prediction = state.get("prediction") or {}
     detection_label = (
         "CYBER ALERT"
         if cyber.get("alert")
@@ -111,11 +143,17 @@ def _render_live_state(state: dict) -> None:
         if faults.get("alarm")
         else "MONITORING"
     )
+    live_io = state.get("live_io") or {}
+    attack = live_io.get("attack") or {}
+    command = live_io.get("command") or {}
+    telemetry = live_io.get("telemetry") or {}
+    mode = state.get("security_mode", "prevention")
 
     st.caption(
         f"Schema {state.get('schema_version', 'unknown')} · "
         f"tick {state.get('tick', 0)} · "
-        f"simulation {float(state.get('simulation_time_s', 0.0)):.1f} s"
+        f"simulation {float(state.get('simulation_time_s', 0.0)):.1f} s · "
+        f"mode {mode.replace('_', ' ')}"
     )
     trial = state.get("trial") or {}
     trial_status = trial.get("status")
@@ -128,69 +166,214 @@ def _render_live_state(state: dict) -> None:
         st.success("Trial completed.")
     elif trial_status == "stopped":
         st.warning("Trial was stopped before the requested end time.")
-    first, second, third, fourth = st.columns(4)
-    first.metric("Cyber verdict", detection_label)
-    second.metric("Diagnosis", cyber.get("diagnosis", "none"))
-    third.metric("Risk score", f"{float(cyber.get('risk', 0.0)):.2f}")
-    fourth.metric("Boundary status", security.get("status", "unknown"))
+    with st.container(horizontal=True):
+        st.metric("Cyber verdict", detection_label, border=True)
+        st.metric("Diagnosis", cyber.get("diagnosis", "none"), border=True)
+        st.metric("Risk score", f"{float(cyber.get('risk', 0.0)):.2f}", border=True)
+        st.metric("Security decision", command.get("decision", "unknown"), border=True)
 
-    st.write(
-        f"**Detector reason:** {cyber.get('reason') or 'No active cyber evidence'}"
-    )
-    st.write(
-        f"**Attack classification:** {cyber.get('attack_kind') or 'none'} · "
-        f"**Replay:** {'detected' if cyber.get('replay_detected') else 'not detected'}"
-    )
-    st.write(
-        f"**Security decision:** {security.get('status', 'unknown')} · "
-        f"**Fail-safe:** {'engaged' if security.get('fail_safe') else 'not engaged'}"
-    )
-    st.write(
-        f"**Physical diagnosis:** {faults.get('primary_fault', 'none')} · "
-        f"**Controller state:** {controller.get('operating_mode', 'unknown')}"
-    )
+    with st.container(border=True):
+        st.subheader("Scenario in progress")
+        kind = attack.get("kind")
+        if kind:
+            st.markdown(
+                f"**{kind.replace('_', ' ').title()}** · "
+                f"{'active now' if attack.get('active') else 'scheduled / inactive'}"
+            )
+            st.write(ATTACK_DETAILS.get(kind, "Simulation attack profile."))
+        else:
+            st.write("No cyberattack profile is active in this trial.")
+        st.caption(
+            f"Physical control: {state.get('scenario', 'healthy')} · "
+            f"security mode: {mode.replace('_', ' ')} · "
+            f"controller state: {controller.get('operating_mode', 'unknown')}"
+        )
 
-    left, right = st.columns(2)
-    with left:
-        st.subheader("Detector signals")
-        st.bar_chart(
-            pd.DataFrame(
+    with st.container(border=True):
+        st.subheader("Command path")
+        st.caption(
+            "Values are per-unit setpoints. Controller = intended, attacker = "
+            "after simulated injection, applied = command sent to the FMU."
+        )
+        command_names = {
+            "load_torque_pu": "Load torque (pu)",
+            "requested_speed_pu": "Speed setpoint (pu)",
+            "cooling_flow_pu": "Cooling flow (pu)",
+        }
+        source_cols = st.columns(3)
+        sources = [
+            ("Controller command", command.get("controller") or {}),
+            ("Attacker command", command.get("attacker") or {}),
+            ("Applied command", command.get("applied") or {}),
+        ]
+        for column, (title, values) in zip(source_cols, sources):
+            with column:
+                is_modified_attacker = title == "Attacker command" and command.get(
+                    "modified"
+                )
+                if is_modified_attacker:
+                    st.error(title, icon=":material/warning:")
+                else:
+                    st.markdown(f"**{title}**")
+                for key, label in command_names.items():
+                    value = values.get(key)
+                    st.metric(label, "—" if value is None else f"{float(value):.3f}")
+        if command.get("reason"):
+            if command.get("decision") in {"safe_state", "blocked_safe_state"}:
+                st.warning(
+                    f"{command.get('decision')}: {command['reason']}",
+                    icon=":material/shield:",
+                )
+            elif command.get("modified"):
+                st.error(
+                    f"Command modified: {command['reason']}",
+                    icon=":material/warning:",
+                )
+
+    with st.container(border=True):
+        st.subheader("Live sensor and telemetry path")
+        plant_values = telemetry.get("plant") or {}
+        observed_values = telemetry.get("observed") or {}
+        modified_channels = set(telemetry.get("modified_channels") or [])
+        sensor_labels = {
+            "T_sensor_C": "Winding sensor (°C)",
+            "T_frame_C": "Frame temperature (°C)",
+            "speed_rpm": "Speed (rpm)",
+            "I_rms_A": "Current (A)",
+            "P_electrical_W": "Electrical power (W)",
+            "P_shaft_W": "Shaft power (W)",
+            "torque_load_Nm": "Load torque (Nm)",
+        }
+        sensor_rows = []
+        for key, label in sensor_labels.items():
+            plant_value = plant_values.get(key)
+            observed_value = observed_values.get(key)
+            sensor_rows.append(
                 {
-                    "score": {
-                        "network": scores.get("network", 0.0),
-                        "twin": scores.get("twin", 0.0),
-                        "physics": scores.get("physics", 0.0),
-                        "combined": scores.get("combined", 0.0),
-                        "CUSUM": cyber.get("cusum", 0.0),
-                    }
+                    "Signal": label,
+                    "Plant value": (
+                        None if plant_value is None else round(float(plant_value), 3)
+                    ),
+                    "Received by twin": (
+                        None
+                        if observed_value is None
+                        else round(float(observed_value), 3)
+                    ),
+                    "Integrity": (
+                        "MODIFIED" if key in modified_channels else "unchanged"
+                    ),
                 }
             )
-        )
-    with right:
-        st.subheader("Residual evidence")
         st.dataframe(
-            pd.DataFrame(
-                [
-                    {"signal": "speed vs command (pu)", "residual": residuals.get("speed_pu", 0.0)},
-                    {"signal": "sensor vs observer (°C)", "residual": residuals.get("temperature_C", 0.0)},
-                    {"signal": "power balance (pu)", "residual": residuals.get("power_balance_pu", 0.0)},
-                ]
-            ),
+            pd.DataFrame(sensor_rows),
             width="stretch",
             hide_index=True,
+        )
+        if modified_channels:
+            st.error(
+                "Telemetry changed in this simulation: "
+                + ", ".join(sorted(modified_channels)),
+                icon=":material/warning:",
+            )
+
+    with st.container(border=True):
+        st.subheader("Twin estimate and consequence prediction")
+        with st.container(horizontal=True):
+            st.metric(
+                "Estimated winding",
+                f"{float(thermal.get('winding_C', 0.0)):.1f} °C",
+                border=True,
+            )
+            st.metric(
+                "Estimated frame",
+                f"{float(thermal.get('frame_C', 0.0)):.1f} °C",
+                border=True,
+            )
+            st.metric(
+                "Winding forecast +30 s",
+                f"{float(prediction.get('winding_30s_C', 0.0)):.1f} °C",
+                border=True,
+            )
+            st.metric(
+                "Winding forecast +60 s",
+                f"{float(prediction.get('winding_60s_C', 0.0)):.1f} °C",
+                border=True,
+            )
+        st.caption(
+            f"Controller: {controller.get('name', 'unknown')} · "
+            f"mode: {controller.get('operating_mode', 'unknown')} · "
+            f"predicted safety margin: "
+            f"{float(controller.get('safety_margin_C', 0.0)):.1f} °C"
+        )
+
+    with st.expander("Detection evidence and physical diagnosis"):
+        if mode == "no_detection":
+            st.info("Cyber detection is disabled for this trial.")
+        else:
+            st.write(
+                f"**Detector reason:** {cyber.get('reason') or 'No active cyber evidence'}"
+            )
+            st.write(
+                f"**Attack classification:** {cyber.get('attack_kind') or 'none'} · "
+                f"**Replay:** {'detected' if cyber.get('replay_detected') else 'not detected'}"
+            )
+            detector_col, residual_col = st.columns(2)
+            with detector_col:
+                st.subheader("Detector signals")
+                st.bar_chart(
+                    pd.DataFrame(
+                        {
+                            "score": {
+                                "network": scores.get("network", 0.0),
+                                "twin": scores.get("twin", 0.0),
+                                "physics": scores.get("physics", 0.0),
+                                "combined": scores.get("combined", 0.0),
+                                "CUSUM": cyber.get("cusum", 0.0),
+                            }
+                        }
+                    )
+                )
+            with residual_col:
+                st.subheader("Residual evidence")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "Signal": "Speed vs command (pu)",
+                                "Residual": residuals.get("speed_pu", 0.0),
+                            },
+                            {
+                                "Signal": "Sensor vs observer (°C)",
+                                "Residual": residuals.get("temperature_C", 0.0),
+                            },
+                            {
+                                "Signal": "Power balance (pu)",
+                                "Residual": residuals.get("power_balance_pu", 0.0),
+                            },
+                        ]
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
+        st.write(
+            f"**Physical diagnosis:** {faults.get('primary_fault', 'none')} · "
+            f"**Boundary status:** {security.get('status', 'unknown')} · "
+            f"**Safe state:** {'engaged' if security.get('fail_safe') else 'not engaged'}"
         )
 
     history = _record_live_history(state)
     if len(history) > 1:
-        st.subheader("Detection history")
-        st.line_chart(history.set_index("time_s")[["risk", "combined", "cusum"]])
-    _render_audit(security.get("recent_events") or [])
-    st.download_button(
-        "Export incident snapshot",
-        data=json.dumps(state, indent=2).encode("utf-8"),
-        file_name=f"cyber_incident_{state.get('tick', 'latest')}.json",
-        mime="application/json",
-    )
+        with st.container(border=True):
+            st.subheader("Detection history")
+            st.line_chart(history.set_index("time_s")[["risk", "combined", "cusum"]])
+    with st.expander("Audit trail and incident export"):
+        _render_audit(security.get("recent_events") or [])
+        st.download_button(
+            "Export incident snapshot",
+            data=json.dumps(state, indent=2).encode("utf-8"),
+            file_name=f"cyber_incident_{state.get('tick', 'latest')}.json",
+            mime="application/json",
+        )
 
 
 def _fetch_live_state(server_url: str, token: str) -> str | None:
@@ -211,8 +394,127 @@ def _fetch_live_state(server_url: str, token: str) -> str | None:
     return None
 
 
+def _render_attacker_station() -> None:
+    st.header("Attacker station")
+    st.caption(
+        "Connect only to a motor simulation you own or have explicit permission "
+        "to demonstrate against. This sends a predefined, bounded attack profile "
+        "to the project simulator; it is not a general-purpose network tool."
+    )
+    server_url = st.text_input(
+        "Motor simulation URL",
+        "http://127.0.0.1:8000",
+        key="attacker_server_url",
+        help="For another laptop, enter the motor laptop's trusted-LAN IP and port.",
+    ).rstrip("/")
+    demo_token = st.text_input(
+        "Demo session token",
+        type="password",
+        key="attacker_demo_token",
+        help="Must match CYBER_RANGE_DEMO_TOKEN on the motor laptop.",
+    )
+    try:
+        response = requests.get(f"{server_url}/health", timeout=3)
+        response.raise_for_status()
+        health = response.json()
+    except requests.RequestException as error:
+        health = None
+        st.error(f"Could not connect to the motor simulator: {_request_error(error)}")
+
+    if health is not None:
+        st.write(
+            f"**Motor:** {'running' if health.get('running') else 'idle'} · "
+            f"**Trial:** {health.get('trial_id') or 'none'} · "
+            f"**Mode:** {(health.get('security_mode') or 'unknown').replace('_', ' ')}"
+        )
+        if not health.get("remote_demo_enabled") or not health.get("running"):
+            st.session_state.pop("cyber_live_state", None)
+        if not health.get("remote_demo_enabled"):
+            st.warning(
+                "The motor operator has not enabled remote demo attacks for this trial."
+            )
+        elif not health.get("running"):
+            st.info("Wait for the motor operator to start a simulation trial.")
+
+    with st.form("remote_demo_attack"):
+        kind = st.selectbox("Attack profile", list(ATTACK_DETAILS))
+        st.caption(ATTACK_DETAILS[kind])
+        duration_s = st.number_input(
+            "Injection duration (seconds)",
+            min_value=1.0,
+            max_value=60.0,
+            value=15.0,
+            step=1.0,
+        )
+        launch = st.form_submit_button(
+            "Inject into simulation",
+            type="primary",
+            disabled=(
+                not demo_token
+                or health is None
+                or not health.get("running")
+                or not health.get("remote_demo_enabled")
+            ),
+        )
+    if launch:
+        try:
+            response = requests.post(
+                f"{server_url}/demo/attack",
+                json={"kind": kind, "duration_s": duration_s},
+                headers=_headers(demo_token),
+                timeout=5,
+            )
+            response.raise_for_status()
+            receipt = response.json()
+            st.success(
+                f"Accepted {receipt['attack_kind'].replace('_', ' ')} for "
+                f"{receipt['duration_s']:.0f} seconds at tick {receipt['start_tick']}."
+            )
+        except requests.RequestException as error:
+            st.error(f"Attack profile was not accepted: {_request_error(error)}")
+
+    refresh, auto = st.columns(2)
+    refresh_clicked = refresh.button("Refresh motor data", key="attacker_refresh")
+    auto_refresh = auto.toggle("Auto-refresh motor data", key="attacker_auto_refresh")
+
+    def update_remote_state() -> None:
+        error = _fetch_live_state(server_url, demo_token)
+        if error:
+            st.error(error)
+            return
+        state = st.session_state.get("cyber_live_state")
+        if state:
+            _render_live_state(state)
+
+    if refresh_clicked:
+        update_remote_state()
+    elif auto_refresh:
+
+        @st.fragment(run_every=1.0)
+        def remote_monitor() -> None:
+            update_remote_state()
+
+        remote_monitor()
+    elif st.session_state.get("cyber_live_state"):
+        _render_live_state(st.session_state.cyber_live_state)
+
+
 def _render_live_workspace() -> None:
-    st.header("Live cybersecurity monitor")
+    role = st.segmented_control(
+        "Choose laptop role",
+        ["Motor simulator", "Attacker station"],
+        default="Motor simulator",
+        key="live_demo_role",
+    )
+    if role == "Attacker station":
+        _render_attacker_station()
+        return
+
+    st.header("Motor simulator")
+    st.caption(
+        "This laptop owns the FMU simulation. Enable remote demo attacks only "
+        "when you intend to run an authorized two-laptop demonstration."
+    )
     server_url = st.text_input(
         "Simulation server URL",
         "http://127.0.0.1:8000",
@@ -242,7 +544,9 @@ def _render_live_workspace() -> None:
             f"**Trial:** {status} · "
             f"**Trial ID:** {health.get('trial_id') or 'none'} · "
             f"**API authentication:** "
-            f"{'required' if health.get('auth_required') else 'optional'}"
+            f"{'required' if health.get('auth_required') else 'optional'} · "
+            f"**Demo token:** "
+            f"{'configured' if health.get('demo_auth_required') else 'not configured'}"
         )
         if status == "failed":
             st.error(
@@ -256,7 +560,39 @@ def _render_live_workspace() -> None:
         left, right = st.columns(2)
         with left:
             physical_fault = st.selectbox("Physical condition", PHYSICAL_FAULTS)
-            attack_kind = st.selectbox("Cyberattack scenario", ATTACKS)
+            security_mode_label = st.selectbox(
+                "Cybersecurity mode",
+                list(SECURITY_MODE_LABELS),
+                index=2,
+            )
+            remote_demo_enabled = st.checkbox(
+                "Allow one remote demo attack this trial",
+                value=False,
+                help=(
+                    "Requires CYBER_RANGE_DEMO_TOKEN on the motor server. "
+                    "The attacker can only select a predefined simulation profile."
+                ),
+            )
+            attack_kind = st.selectbox(
+                "Local attack profile (optional)",
+                ATTACKS,
+                disabled=remote_demo_enabled,
+            )
+            if remote_demo_enabled:
+                st.caption(
+                    "Remote mode is enabled. Choose attacks from the attacker "
+                    "laptop after this trial starts."
+                )
+                if health and not health.get("auth_required"):
+                    st.warning(
+                        "Set CYBER_RANGE_API_TOKEN on the motor server before "
+                        "enabling remote demo mode."
+                    )
+                elif health and not health.get("demo_auth_required"):
+                    st.warning(
+                        "Set CYBER_RANGE_DEMO_TOKEN on the motor server before "
+                        "enabling remote demo mode."
+                    )
             controller = st.selectbox(
                 "Thermal supervisory controller",
                 ["constrained", "adaptive", "baseline"],
@@ -291,6 +627,8 @@ def _render_live_workspace() -> None:
                 "stop_s": duration_s,
                 "cyber_attack": None if attack_kind == "none" else attack_kind,
                 "cyber_start_s": start_s if attack_kind != "none" else None,
+                "security_mode": SECURITY_MODE_LABELS[security_mode_label],
+                "remote_demo_enabled": remote_demo_enabled,
             }
             try:
                 started = requests.post(

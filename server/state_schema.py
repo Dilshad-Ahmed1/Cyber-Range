@@ -16,6 +16,8 @@ def build_state(
     measurement: dict[str, float],
     result: PipelineResult,
     security: dict[str, Any] | None = None,
+    security_mode: str = "prevention",
+    live_io: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the one payload shared by WebSocket, VR, and live UI clients."""
     return {
@@ -24,7 +26,9 @@ def build_state(
         "monotonic_tick_timestamp_ns": time.monotonic_ns(),
         "simulation_time_s": float(simulation_time_s),
         "scenario": scenario,
+        "security_mode": security_mode,
         "security": security or {"status": "ok"},
+        "live_io": live_io or {},
         "measurements": {key: float(value) for key, value in measurement.items()},
         "estimated_thermal": {
             "winding_C": result.estimate.estimated_winding_C,

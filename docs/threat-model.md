@@ -3,16 +3,18 @@
 ## Scope and trust boundary
 
 This threat model covers local, authorized simulation runs, the Python live
-server, its Streamlit client, and local result/audit files. It does not cover
+server, its Streamlit client, local result/audit files, and the optional
+two-laptop demonstration on a trusted private network. It does not cover
 real motors, PLCs, VFDs, fieldbus protocols, hardware firmware, external
 deployment, or operation of physical equipment.
 
 ```text
-Streamlit client -- optional local bearer token --> FastAPI simulation server
-                                                   |
- cyberattack/fault shims --> FMU observations --> twin + detector
-                                                   |
- signed command --> security policy + audit --> simulated FMU
+Motor Streamlit -- operator token --> FastAPI simulation server
+Attacker Streamlit -- demo token --> predefined simulation attack API
+                                      |
+       attack/fault shims --> FMU observations --> twin + detector
+                                      |
+       signed command --> policy + audit --> simulated FMU
 ```
 
 Physical fault profiles are separate from cyberattack injection. They provide
@@ -44,13 +46,23 @@ mislabeling them as cyber activity.
 | Resource exhaustion | Bounded retained state, audit history and WebSocket clients | No rate limiting or distributed denial-of-service protection |
 | Evaluation-label leakage | Attack ground truth excluded from WebSocket state and liveness response | Authorized detection endpoint and local result files expose labels |
 
+The remote demonstration API accepts only configured attack profiles, one per
+explicitly opted-in trial, with a maximum duration of 60 seconds. It does not
+accept arbitrary commands, scripts, or physical-device targets. Its dedicated
+demo token cannot start or stop trials. Enabling the remote demo requires both
+the operator API token and the dedicated demo token; non-loopback API binding
+also requires the operator API token. Remote demonstrations should remain on
+a trusted private network or use trusted TLS termination.
+
 ## Safe-state behavior
 
-The proposed experiment mode uses a signed, bounded safe-state command when
-command/telemetry policy rejects data or the cyber detector raises a persistent
-cyber diagnosis. The action is a simulation experiment, not an emergency stop
-claim. Detection-only and no-security arms intentionally omit intervention to
-provide baselines.
+The live `prevention` mode uses a signed, bounded safe-state command when
+command policy rejects data or the cyber detector raises a persistent cyber
+diagnosis, and stops applying simulated telemetry injection after detection.
+The action is a simulation experiment, not an emergency stop claim.
+`detection_only` reports evidence without intervening; `no_detection` disables
+the cyber detector and allows bounded demo injections through the simulated
+command path to establish a baseline.
 
 ## Scoring protocol
 

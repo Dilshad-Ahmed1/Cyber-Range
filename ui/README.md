@@ -2,8 +2,11 @@
 
 The Streamlit app is limited to simulation cybersecurity work:
 
-- Start/stop a live FMU trial and view cyber verdicts, physical diagnosis,
-  detector signals, decision status and audit events.
+- Run a live FMU trial as the **motor simulator** or connect as the
+  **attacker station** on a second laptop.
+- View controller, attacker-modified and applied commands; compare plant
+  telemetry with values observed by the twin; inspect cyber verdicts, physical
+  diagnosis, detector signals, safe-state decisions and audit events.
 - Launch matched no-security, detection-only, and prevention campaigns for
   normal, attack, physical-fault negative-control, and combined scenarios.
 - Inspect precision, recall, F1, false-positive rate, latency, attack success,
@@ -17,7 +20,14 @@ exporting the FMU:
 .\.venv\Scripts\python.exe -m streamlit run ui\app.py
 ```
 
-Set `CYBER_RANGE_API_TOKEN` on the API and enter the same token in the live
-monitor for authenticated trial control. The UI reads the shared
-`schema/twin_state_v1.json` payload and does not duplicate detector or
-controller calculations.
+For local use, set `CYBER_RANGE_API_TOKEN` on the API and enter it in the motor
+simulator UI. For two laptops, bind the API to the motor laptop's private LAN
+interface and configure both `CYBER_RANGE_API_TOKEN` and a separate
+`CYBER_RANGE_DEMO_TOKEN`. The motor operator must opt into remote demo attacks
+when starting a trial; the attacker station can then submit one predefined
+profile lasting no more than 60 seconds. It cannot send arbitrary commands or
+target a physical device. Follow the network and token setup in the root
+`README.md`.
+
+The UI consumes the shared `schema/twin_state_v1.json` state payload and does
+not duplicate detector or controller calculations.

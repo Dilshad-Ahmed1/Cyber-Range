@@ -178,12 +178,66 @@ evaluation metrics. Configure `CYBER_RANGE_API_TOKEN` on the server to protect
 trial controls and detection summaries. For remote UI access, use a trusted
 TLS-terminating reverse proxy; do not expose the development server directly.
 
+## Two-laptop simulation demonstration
+
+This demonstration connects a second app instance to the first laptop's
+**simulation API only**. It does not connect to or send commands to a physical
+motor, PLC, VFD, or other device. Run both laptops on a trusted private network
+and only against a simulation you own or are authorized to demonstrate.
+
+On the motor laptop, use separate, non-empty tokens for operator controls and
+the restricted demo-attack endpoint. Keep them private and share only the demo
+token with the attacker laptop:
+
+```powershell
+$env:CYBER_RANGE_API_TOKEN = "<private operator token>"
+$env:CYBER_RANGE_DEMO_TOKEN = "<separate demo-only token>"
+python -m server.live_server --host 0.0.0.0 --port 8000
+streamlit run .\ui\app.py
+```
+
+The API refuses a non-loopback bind unless `CYBER_RANGE_API_TOKEN` is set, and
+remote demo opt-in requires both configured tokens. In the motor UI, select a
+cybersecurity mode, enable **Allow one remote demo
+attack this trial**, and start the simulation. Find the motor laptop's local
+IP address with `ipconfig`; permit TCP port 8000 only on the trusted private
+network using the operating-system firewall.
+
+On the attacker laptop, install the same project dependencies, then run:
+
+```powershell
+streamlit run .\ui\app.py
+```
+
+Choose **Attacker station**, enter the motor laptop's URL (for example
+`http://192.168.1.25:8000`) and the demo-only token, and select one predefined
+attack profile. The demo endpoint allows one profile per trial, with a maximum
+duration of 60 seconds; it does not accept arbitrary commands, scripts, or
+payloads. Use an end-to-end trusted TLS setup instead of plain HTTP if the
+demonstration network is not isolated and trusted.
+
+The motor view presents controller-intended, attacker-modified, and applied
+command values, alongside plant and twin-observed telemetry. Modified values
+are highlighted. The three live modes are:
+
+- **No detection:** the cyber detector is disabled and the bounded simulated
+  attack is allowed through the demo command path.
+- **Detection only:** detector evidence is shown, but the simulated command
+  path is not intervened on.
+- **Prevention:** a rejected command or cyber alert selects a bounded safe
+  simulation command; telemetry injection is filtered after an alert.
+
+These are educational simulation behaviors, not safety guarantees. Stop the
+trial and shut down the API when the demonstration is complete.
+
 Server endpoints:
 
 - `GET /health`: liveness and bounded security counters.
 - `GET /trials/detection`: token-protected detection summary.
 - `POST /trials/start`, `POST /trials/stop`: token-protected simulation
   lifecycle.
+- `POST /demo/attack`: demo-token-protected, one-shot predefined simulation
+  attack injection; requires the motor operator to opt in on trial start.
 - `WebSocket /ws`: live twin, cyber verdict and security-event state.
 
 ## Tests

@@ -6,11 +6,18 @@ import os
 from fastapi import Header, HTTPException, WebSocket
 
 API_TOKEN_ENV = "CYBER_RANGE_API_TOKEN"
+DEMO_TOKEN_ENV = "CYBER_RANGE_DEMO_TOKEN"
 
 
 def configured_api_token() -> str | None:
     """Return the operator-configured API token, or ``None`` if auth is off."""
     token = os.environ.get(API_TOKEN_ENV, "").strip()
+    return token or None
+
+
+def configured_demo_token() -> str | None:
+    """Return the separate token used only by the simulation demo attacker."""
+    token = os.environ.get(DEMO_TOKEN_ENV, "").strip()
     return token or None
 
 
@@ -47,12 +54,48 @@ async def require_api_token(
         )
 
 
+async def require_demo_token(
+    authorization: str | None = Header(default=None),
+) -> None:
+    """Require a separately configured token for remote demo attack controls."""
+    expected = configured_demo_token()
+    if expected is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{DEMO_TOKEN_ENV} must be configured to enable remote demo controls",
+        )
+    scheme, _, value = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token_matches(value.strip(), expected):
+        raise HTTPException(
+            status_code=401,
+            detail="missing or invalid demo bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
 def websocket_token_allowed(websocket: WebSocket) -> bool:
-    """Accept the token as ``?token=`` or an ``Authorization`` header."""
-    if configured_api_token() is None:
+    """Accept the operator or demo token as query value or bearer header."""
+    expected_tokens = [
+        token
+        for token in (configured_api_token(), configured_demo_token())
+        if token is not None
+    ]
+    if not expected_tokens:
         return True
     provided = websocket.query_params.get("token") or ""
     scheme, _, value = (websocket.headers.get("authorization") or "").partition(" ")
     if scheme.lower() == "bearer":
         provided = value.strip()
-    return token_matches(provided)
+    return any(token_matches(provided, expected) for expected in expected_tokens)
+
+
+def websocket_uses_demo_token(websocket: WebSocket) -> bool:
+    """Whether a websocket credential is the restricted demo token."""
+    expected = configured_demo_token()
+    if expected is None:
+        return False
+    provided = websocket.query_params.get("token") or ""
+    scheme, _, value = (websocket.headers.get("authorization") or "").partition(" ")
+    if scheme.lower() == "bearer":
+        provided = value.strip()
+    return token_matches(provided, expected)
